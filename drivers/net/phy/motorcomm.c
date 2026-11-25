@@ -1595,6 +1595,7 @@ static int yt8521_modify_bmcr_paged(struct phy_device *phydev, int page,
 			if (!(ret & BMCR_RESET))
 				return phy_restore_page(phydev, old_page, 0);
 		}
+		ret = -ETIMEDOUT;
 	}
 
 err_restore_page:
