@@ -625,24 +625,27 @@ static int set_dontroute(int sd)
 	return 0;
 }
 
-static int str_to_uint(const char *str, int min, int max, unsigned int *value)
+static int str_to_uint(const char *str, unsigned int min, unsigned int max,
+		       unsigned int *value)
 {
-	int number;
+	unsigned long number;
 	char *end;
 
 	errno = 0;
-	number = (unsigned int) strtoul(str, &end, 0);
+	number = strtoul(str, &end, 0);
 
 	/* entire string should be consumed by conversion
 	 * and value should be between min and max
 	 */
-	if (((*end == '\0') || (*end == '\n')) && (end != str) &&
-	    (errno != ERANGE) && (min <= number) && (number <= max)) {
-		*value = number;
-		return 0;
-	}
+	if (end == str || errno)
+		return -1;
+	if (*end != '\0' && (*end != '\n' || end[1]))
+		return -1;
+	if (number < min || number > max)
+		return -1;
 
-	return -1;
+	*value = (unsigned int)number;
+	return 0;
 }
 
 static int resolve_devices(struct sock_args *args)
