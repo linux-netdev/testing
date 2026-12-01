@@ -42,6 +42,7 @@
 #include <linux/mii.h>
 #include <linux/ethtool.h>
 #include <linux/if_vlan.h>
+#include <linux/phylink.h>
 
 #define BAR_0		0
 #define BAR_1		1
@@ -272,6 +273,11 @@ struct e1000_adapter {
 
 	/* structs defined in e1000_hw.h */
 	struct e1000_hw hw;
+	struct phylink *phylink;
+	struct phylink_config phylink_config;
+	/* phylink's link state vs. MAC resets and TX enable */
+	struct mutex phylink_lock;
+	bool phylink_up;
 	struct e1000_hw_stats stats;
 	struct e1000_phy_info phy_info;
 	struct e1000_phy_stats phy_stats;
