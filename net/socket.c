@@ -2853,6 +2853,7 @@ int __sys_sendmmsg(int fd, struct mmsghdr __user *mmsg, unsigned int vlen,
 					     &msg_sys, flags, &used_address, MSG_EOR);
 			if (err < 0)
 				break;
+			++datagrams;
 			err = put_user(err, &compat_entry->msg_len);
 			++compat_entry;
 		} else {
@@ -2861,13 +2862,13 @@ int __sys_sendmmsg(int fd, struct mmsghdr __user *mmsg, unsigned int vlen,
 					     &msg_sys, flags, &used_address, MSG_EOR);
 			if (err < 0)
 				break;
+			++datagrams;
 			err = put_user(err, &entry->msg_len);
 			++entry;
 		}
 
 		if (err)
 			break;
-		++datagrams;
 		if (msg_data_left(&msg_sys))
 			break;
 		cond_resched();
