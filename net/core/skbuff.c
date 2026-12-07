@@ -1181,6 +1181,8 @@ fastpath:
 
 void skb_release_head_state(struct sk_buff *skb)
 {
+	trace_skb_release(skb, __builtin_return_address(0));
+
 	skb_dst_drop(skb);
 	if (skb->destructor) {
 		DEBUG_NET_WARN_ON_ONCE(in_hardirq());
@@ -1473,6 +1475,7 @@ EXPORT_SYMBOL(consume_skb);
 void __consume_stateless_skb(struct sk_buff *skb)
 {
 	trace_consume_skb(skb, __builtin_return_address(0));
+	trace_skb_release(skb, __builtin_return_address(0));
 	skb_release_data(skb, SKB_CONSUMED);
 	kfree_skbmem(skb);
 }
@@ -1510,6 +1513,8 @@ void __napi_kfree_skb(struct sk_buff *skb, enum skb_drop_reason reason)
 
 void napi_skb_free_stolen_head(struct sk_buff *skb)
 {
+	trace_skb_release(skb, __builtin_return_address(0));
+
 	if (unlikely(skb->slow_gro)) {
 		nf_reset_ct(skb);
 		skb_dst_drop(skb);
@@ -1642,6 +1647,7 @@ static struct sk_buff *__skb_clone(struct sk_buff *n, struct sk_buff *skb)
 	C(pp_recycle);
 	n->destructor = NULL;
 	C(alloc_cpu);
+	n->traced = 0;
 	C(tail);
 	C(end);
 	C(head);
