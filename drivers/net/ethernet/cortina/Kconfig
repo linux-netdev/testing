@@ -20,4 +20,18 @@ config GEMINI_ETHERNET
 	help
 	  This driver supports StorLink SL351x (Gemini) dual Gigabit Ethernet.
 
+config CS7542_ETHERNET
+	tristate "Cortina CS7542 network engine"
+	depends on OF && OF_RESERVED_MEM && HAS_IOMEM && HAS_DMA
+	select PHYLINK
+	select MFD_SYSCON
+	select RESET_CONTROLLER
+	help
+	  Support the CS7542 network engine GMACs with a CPU DMA datapath.
+	  A dedicated queue-manager DDR reservation and exclusive ownership
+	  of all seven NI, FE, TM, SCH, QM, DMA and NI-XRAM reset lines are
+	  required. The shared DMA line covers both LSO and SSP.
+	  To compile this driver as a module, choose M; the module is named
+	  cs7542-eth.
+
 endif # NET_VENDOR_CORTINA
