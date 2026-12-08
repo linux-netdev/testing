@@ -164,10 +164,9 @@ err_free:
 }
 
 /*
- * Handle an asynchronous event. This runs on the PCI layer's own workqueue,
- * so it outlives any auxiliary driver: the driver only ever registers a
- * callback here, and the memory this touches belongs to xsc_core_device
- * rather than to the eth private area.
+ * Handle an asynchronous event. This runs on the PCI layer's own workqueue.
+ * The registered callback may touch client-owned memory (the eth private
+ * area), so a client must unregister before freeing it.
  */
 static void xsc_event_work(struct work_struct *work)
 {
