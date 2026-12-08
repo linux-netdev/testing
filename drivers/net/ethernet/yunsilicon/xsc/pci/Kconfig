@@ -8,6 +8,7 @@ config YUNSILICON_XSC_PCI
 	tristate "Yunsilicon XSC PCI driver"
 	depends on PCI
 	depends on NET
+	select AUXILIARY_BUS
 	help
 	  This driver provides the PCI core for Yunsilicon XSC
 	  ethernet devices.
