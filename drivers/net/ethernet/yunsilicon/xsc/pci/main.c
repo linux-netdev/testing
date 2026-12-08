@@ -66,6 +66,8 @@ static int xsc_cmd_query_hca_cap(struct xsc_core_device *xdev,
 	caps->msix_num = be16_to_cpu(out->hca_cap.msix_num);
 
 	caps->log_max_qp_depth = out->hca_cap.log_max_qp_depth;
+	caps->raweth_rss_qp_id_base =
+		be16_to_cpu(out->hca_cap.raweth_rss_qp_id_base);
 
 	xdev->pcie_no = out->hca_cap.pcie_no;
 	xdev->pf_id = out->hca_cap.pf_id;
