@@ -17,6 +17,8 @@ struct xsc_adapter {
 
 	struct xsc_eth_params	nic_param;
 
+	struct xsc_channel	channel;
+
 	/* true between ndo_open and ndo_stop */
 	bool			opened;
 };
