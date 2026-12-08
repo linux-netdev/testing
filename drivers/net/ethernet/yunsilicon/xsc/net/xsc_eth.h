@@ -21,6 +21,9 @@ struct xsc_adapter {
 
 	/* true between ndo_open and ndo_stop */
 	bool			opened;
+
+	/* serializes open and close against the link event handler */
+	struct mutex		state_lock;
 };
 
 static inline struct net_device *xsc_dev_to_netdev(struct xsc_core_device *xdev)
