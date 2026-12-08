@@ -17,7 +17,9 @@ struct xsc_core_device;
 #define XSC_MAX_NUM_PCIE_INTF		2
 #define XSC_MAX_PF_NUM_PER_PCIE		8
 
-/* hca_cap mbox version */
+/* hca_cap mbox version; firmware fills msix_base/msix_num only for
+ * requests below V3, so the version must stay under it
+ */
 #define XSC_CMD_QUERY_HCA_CAP_V1	1
 
 enum {
