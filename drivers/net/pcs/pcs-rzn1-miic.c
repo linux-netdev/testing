@@ -128,6 +128,11 @@ static const char * const index_to_string[] = {
 	"CONV5",
 };
 
+static const char * const rzn1_reset_ids[] = {
+	"tsrst",
+	"crst",
+};
+
 static struct modctrl_match rzt2h_modctrl_match_table[] = {
 	{0x0, {ETHSS_GMAC0_PORT, ETHSS_ETHSW_PORT0, ETHSS_ETHSW_PORT1,
 	       ETHSS_ETHSW_PORT2, ETHSS_GMAC1_PORT}},
@@ -226,6 +231,7 @@ enum miic_type {
  * @sw_mode_mask: Switch mode mask
  * @reset_ids: Reset names array
  * @reset_count: Number of entries in the reset_ids array
+ * @reset_required: Whether failure to get resets node is critical
  * @init_unlock_lock_regs: Flag to indicate if registers need to be unlocked
  *  before access.
  * @miic_write: Function pointer to write a value to a MIIC register
@@ -244,6 +250,7 @@ struct miic_of_data {
 	u8 sw_mode_mask;
 	const char * const *reset_ids;
 	u8 reset_count;
+	bool reset_required;
 	bool init_unlock_lock_regs;
 	void (*miic_write)(struct miic *miic, int offset, u32 value);
 	enum miic_type type;
@@ -766,9 +773,12 @@ static int miic_reset_control_init(struct miic *miic)
 
 	ret = devm_reset_control_bulk_get_exclusive(dev, of_data->reset_count,
 						    miic->rsts);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "failed to get bulk reset lines\n");
+	if (ret) {
+		if (of_data->reset_required)
+			return dev_err_probe(dev, ret, "failed to get bulk reset lines\n");
+		else
+			return 0;
+	}
 
 	ret = reset_control_bulk_deassert(of_data->reset_count, miic->rsts);
 	if (ret)
@@ -855,6 +865,9 @@ static struct miic_of_data rzn1_miic_of_data = {
 	.miic_port_start = 1,
 	.miic_port_last = 5,
 	.sw_mode_mask = GENMASK(4, 0),
+	.reset_ids = rzn1_reset_ids,
+	.reset_count = ARRAY_SIZE(rzn1_reset_ids),
+	.reset_required = false,
 	.init_unlock_lock_regs = true,
 	.miic_write = miic_reg_writel_unlocked,
 	.type = MIIC_TYPE_RZN1,
@@ -873,6 +886,7 @@ static struct miic_of_data rzt2h_miic_of_data = {
 	.sw_mode_mask = GENMASK(2, 0),
 	.reset_ids = rzt2h_reset_ids,
 	.reset_count = ARRAY_SIZE(rzt2h_reset_ids),
+	.reset_required = true,
 	.miic_write = miic_reg_writel_locked,
 	.type = MIIC_TYPE_RZT2H,
 };
