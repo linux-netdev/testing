@@ -13,6 +13,8 @@
 #include "../mtk_ctrl_plane.h"
 #include "mtk_trans_ctrl.h"
 
+struct mtk_fsm_param;
+
 #define TXQ(N)					(N)
 #define RXQ(N)					(N)
 
@@ -68,6 +70,10 @@ struct rxq {
 	int (*rx_done)(struct sk_buff *skb, void *priv);
 	/* set under rearm_lock; read without it only by the retry path */
 	bool need_exit;
+	/* set under rearm_lock when a stop of this queue failed; the queue
+	 * is then neither restarted nor resumed
+	 */
+	bool stop_failed;
 	/* set when the queue must be programmed and started again after an IP
 	 * reset; consumed by mtk_cldma_rx_done_work(), the owner of free_idx
 	 */
@@ -99,6 +105,13 @@ struct txq {
 	u32 wr_idx;
 	u32 free_idx;
 	bool tx_started;
+	/* Set while a queue error is being handled (stop, then flush), and
+	 * left set if that stop failed: the device may still be walking the
+	 * ring, so new requests are refused with -EPIPE and the ones already
+	 * queued are kept.  Once the queue is published it is written under
+	 * rearm_lock and ring_lock, and read under either.
+	 */
+	bool is_stopping;
 };
 
 struct cldma_dev {
@@ -107,10 +120,12 @@ struct cldma_dev {
 };
 
 int mtk_cldma_init(struct mtk_ctrl_trans *trans);
+void mtk_cldma_quiesce(struct mtk_ctrl_trans *trans);
 void mtk_cldma_exit(struct mtk_ctrl_trans *trans);
 int mtk_cldma_submit_tx(void *dev, struct sk_buff *skb);
 int mtk_cldma_get_tx_budget(void *dev, enum mtk_hif_id hif_id, u32 qno);
 int mtk_cldma_trb_process(void *dev, struct sk_buff *skb);
+void mtk_cldma_fsm_state_listener(struct mtk_fsm_param *param, struct mtk_ctrl_trans *trans);
 int mtk_cldma_check_ch_cfg(void *dev, struct queue_info *que);
 
 #endif
