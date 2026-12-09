@@ -48,6 +48,8 @@ void mtk_port_release(struct kref *port_kref)
 	struct mtk_port *port;
 
 	port = container_of(port_kref, struct mtk_port, kref);
+	if (mtk_port_get_ops(port->info.type)->exit)
+		mtk_port_get_ops(port->info.type)->exit(port);
 	kfree(port);
 }
 
@@ -91,8 +93,11 @@ static struct mtk_port *mtk_port_alloc_and_add(struct mtk_port_mngr *port_mngr,
 		goto err_free_port;
 
 	ret = mtk_port_tbl_add(port_mngr, port);
-	if (ret < 0)
-		goto err_free_port;
+	if (ret < 0) {
+		/* ->init() has run, so ->exit must run too. */
+		mtk_port_release(&port->kref);
+		goto err_alloc_port;
+	}
 
 	return port;
 
@@ -260,6 +265,10 @@ static int mtk_port_tx_complete(struct sk_buff *skb)
 		dev_warn_ratelimited(port->port_mngr->ctrl_blk->mdev->dev,
 				     "Failed to send data: status:%d, port:%s\n",
 				     trb->status, port->info.name);
+
+	/* Locking rule: see struct mtk_port_ops. */
+	if (mtk_port_get_ops(port->info.type)->tx_complete)
+		mtk_port_get_ops(port->info.type)->tx_complete(port);
 
 	kref_put(&trb->kref, mtk_port_trb_free);
 
@@ -570,6 +579,27 @@ int mtk_port_ch_disable(struct mtk_port *port)
 	return ret;
 }
 
+static void mtk_port_enable_by_type(struct mtk_port_mngr *port_mngr, int tbl_type)
+{
+	struct mtk_port *port;
+	unsigned long index;
+
+	xa_for_each(&port_mngr->port_tbl[tbl_type], index, port) {
+		if (port->peer_enabled)
+			mtk_port_get_ops(port->info.type)->enable(port);
+	}
+}
+
+/* A port enumeration writes peer_enabled only for the ports it lists. */
+static void mtk_port_clear_peer_enabled(struct mtk_port_mngr *port_mngr)
+{
+	struct mtk_port *port;
+	unsigned long index;
+
+	xa_for_each(&port_mngr->port_tbl[PORT_TBL_MD], index, port)
+		port->peer_enabled = false;
+}
+
 void mtk_port_mngr_fsm_state_handler(struct mtk_fsm_param *fsm_param, void *arg)
 {
 	struct mtk_port_mngr *port_mngr;
@@ -582,6 +612,9 @@ void mtk_port_mngr_fsm_state_handler(struct mtk_fsm_param *fsm_param, void *arg)
 	switch (fsm_param->to) {
 	case FSM_STATE_OFF:
 		mtk_port_disable(port_mngr);
+		break;
+	case FSM_STATE_READY:
+		mtk_port_enable_by_type(port_mngr, PORT_TBL_MD);
 		break;
 	default:
 		break;
@@ -601,6 +634,7 @@ void mtk_port_mngr_fsm_state_handler_late(struct mtk_fsm_param *fsm_param, void 
 	switch (fsm_param->to) {
 	case FSM_STATE_BOOTUP:
 		if (fsm_param->fsm_flag & FSM_F_MD_HS_START) {
+			mtk_port_clear_peer_enabled(port_mngr);
 			port = mtk_port_search_by_id(port_mngr, CCCI_CONTROL_RX);
 			if (port)
 				mtk_port_get_ops(port->info.type)->enable(port);
