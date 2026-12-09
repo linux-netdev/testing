@@ -52,12 +52,12 @@ properties:
 
   resets:
     items:
-      - description: Converter register reset
+      - description: Converter register or timestamp selector reset
       - description: Converter reset
 
   reset-names:
     items:
-      - const: rst
+      - enum: [rst, tsrst]
       - const: crst
 
   renesas,miic-switch-portin:
@@ -109,8 +109,6 @@ allOf:
       properties:
         renesas,miic-switch-portin:
           enum: [1, 2]
-        resets: false
-        reset-names: false
       patternProperties:
         "^mii-conv@[0-5]$":
           properties:
@@ -229,6 +227,9 @@ examples:
               <&sysctrl R9A06G032_CLK_RMII_REF>,
               <&sysctrl R9A06G032_HCLK_SWITCH_RG>;
       clock-names = "mii_ref", "rgmii_ref", "rmii_ref", "hclk";
+      resets = <&sysctrl R9A06G032_RST_TS>,
+               <&sysctrl R9A06G032_RST_MIIC>;
+      reset-names = "tsrst", "crst";
       renesas,miic-switch-portin = <MIIC_GMAC2_PORT>;
       power-domains = <&sysctrl>;
 
