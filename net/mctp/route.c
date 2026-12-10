@@ -1210,18 +1210,11 @@ int mctp_local_output(struct sock *sk, struct mctp_dst *dst,
 
 /* route management */
 
-/* mctp_route_add(): Add the provided route, previously allocated via
- * mctp_route_alloc(). On success, takes ownership of @rt, which includes a
- * hold on rt->dev for usage in the route table. On failure a caller will want
- * to mctp_route_release().
- *
- * We expect that the caller has set rt->type, rt->dst_type, rt->min, rt->max,
- * rt->mtu and either rt->dev (with a reference held appropriately) or
- * rt->gateway. Other fields will be populated.
- */
-static int mctp_route_add(struct net *net, struct mctp_route *rt)
+static int mctp_route_validate(struct net *net, struct mctp_route *rt)
 {
 	struct mctp_route *ert;
+
+	ASSERT_RTNL();
 
 	if (!mctp_address_unicast(rt->min) || !mctp_address_unicast(rt->max))
 		return -EINVAL;
@@ -1243,8 +1236,6 @@ static int mctp_route_add(struct net *net, struct mctp_route *rt)
 		return -EINVAL;
 	}
 
-	ASSERT_RTNL();
-
 	/* Prevent duplicate identical routes. */
 	list_for_each_entry(ert, &net->mctp.routes, list) {
 		if (mctp_rt_compare_exact(rt, ert)) {
@@ -1252,8 +1243,26 @@ static int mctp_route_add(struct net *net, struct mctp_route *rt)
 		}
 	}
 
-	list_add_rcu(&rt->list, &net->mctp.routes);
+	return 0;
+}
 
+/* Take ownership of a route validated in the same RTNL critical section. */
+void mctp_route_publish(struct net *net, struct mctp_route *rt)
+{
+	ASSERT_RTNL();
+	list_add_rcu(&rt->list, &net->mctp.routes);
+}
+
+/* On failure, the caller retains ownership of the route. */
+static int mctp_route_add(struct net *net, struct mctp_route *rt)
+{
+	int rc;
+
+	rc = mctp_route_validate(net, rt);
+	if (rc)
+		return rc;
+
+	mctp_route_publish(net, rt);
 	return 0;
 }
 
@@ -1287,7 +1296,9 @@ static int mctp_route_remove(struct net *net, unsigned int netid,
 	return dropped ? 0 : -ENOENT;
 }
 
-int mctp_route_add_local(struct mctp_dev *mdev, mctp_eid_t addr)
+/* On success, return an unpublished route to be published under RTNL. */
+int mctp_route_prepare_local(struct mctp_dev *mdev, mctp_eid_t addr,
+			     struct mctp_route **rtp)
 {
 	struct mctp_route *rt;
 	int rc;
@@ -1304,11 +1315,14 @@ int mctp_route_add_local(struct mctp_dev *mdev, mctp_eid_t addr)
 
 	mctp_dev_hold(rt->dev);
 
-	rc = mctp_route_add(dev_net(mdev->dev), rt);
-	if (rc)
+	rc = mctp_route_validate(dev_net(mdev->dev), rt);
+	if (rc) {
 		mctp_route_release(rt);
+		return rc;
+	}
 
-	return rc;
+	*rtp = rt;
+	return 0;
 }
 
 int mctp_route_remove_local(struct mctp_dev *mdev, mctp_eid_t addr)
