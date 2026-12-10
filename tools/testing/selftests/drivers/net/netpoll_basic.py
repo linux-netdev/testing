@@ -12,11 +12,14 @@
  sending netpoll messages (via netconsole) to trigger the poll.
 
  In parallel, bpftrace is used to detect if netpoll_poll_dev() was called. If
- so, the test passes, otherwise it will be skipped. This test is very dependent on
- the driver and environment, given we are trying to trigger a tricky scenario.
+ it was not, the test reports XFAIL. If it was, the test checks that the
+ device still receives traffic and that no TX queue timed out once netpoll is
+ idle. This test is very dependent on the driver and environment, given we are
+ trying to trigger a tricky scenario.
 """
 
 import errno
+import glob
 import logging
 import os
 import random
@@ -31,6 +34,7 @@ from lib.py import (
     defer,
     ethtool,
     GenerateTraffic,
+    ip,
     ksft_exit,
     ksft_pr,
     ksft_run,
@@ -62,6 +66,10 @@ MAPS: dict[str, int] = {}
 BPF_THREAD: Optional[threading.Thread] = None
 # Time bpftrace will be running in parallel.
 BPFTRACE_TIMEOUT: int = 10
+# Longer than the 5 s TX watchdog timeout most drivers use
+TX_WATCHDOG_WAIT: int = 6
+# Minimum packets received once netpoll is idle
+MIN_RX_PKTS: int = 1000
 
 
 def ethtool_get_ringsize(interface_name: str) -> tuple[int, int]:
@@ -330,6 +338,37 @@ def do_netpoll_flush(cfg: NetDrvEpEnv, ifname: str, target_name: str) -> None:
         time.sleep(0.4)
 
 
+def tx_timeout_count(ifname: str) -> int:
+    """Sum the TX timeout counters of all TX queues"""
+    count = 0
+    for path in glob.glob(f"/sys/class/net/{ifname}/queues/tx-*/tx_timeout"):
+        with open(path, "r", encoding="utf-8") as file:
+            count += int(file.read())
+    return count
+
+
+def rx_packet_count(ifname: str) -> int:
+    """Read the RX packet counter of the interface"""
+    return ip(f"-s link show dev {ifname}", json=True)[0]["stats64"]["rx"]["packets"]
+
+
+def check_traffic_flows(cfg: NetDrvEpEnv, ifname: str, tx_timeouts: int) -> None:
+    """
+    netpoll polls NAPI with a budget of 0. A driver that leaves its IRQ
+    masked after such a poll stops receiving once netpoll is idle, and its
+    TX queue times out.
+    """
+    time.sleep(TX_WATCHDOG_WAIT)
+    start = rx_packet_count(ifname)
+    time.sleep(1)
+    cfg.wait_hw_stats_settle()
+    rx_pkts = rx_packet_count(ifname) - start
+    if rx_pkts < MIN_RX_PKTS:
+        raise KsftFailEx(f"Received {rx_pkts} packets after netpoll")
+    if tx_timeout_count(ifname) != tx_timeouts:
+        raise KsftFailEx("TX timeout after netpoll")
+
+
 def configure_network(ifname: str) -> None:
     """Configure ring size and queue numbers"""
 
@@ -364,7 +403,10 @@ def test_netpoll(cfg: NetDrvEpEnv) -> None:
 
     try:
         traffic = GenerateTraffic(cfg)
+        tx_timeouts = tx_timeout_count(ifname)
         do_netpoll_flush_monitored(cfg, ifname, target_name)
+        netcons_delete_target(target_name)
+        check_traffic_flows(cfg, ifname, tx_timeouts)
     finally:
         if traffic:
             traffic.stop()
