@@ -261,6 +261,7 @@ struct ice_qs_cfg {
 	u16 *vsi_map;
 	u16 vsi_map_offset;
 	u8 mapping_mode;
+	bool no_cut;	/* fail rather than scatter fewer queues */
 };
 
 struct ice_sw {
