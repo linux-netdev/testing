@@ -75,6 +75,24 @@ attribute, which represents the pending change in size. For example:
 Note that changes in resource size may require a device reload to properly
 take effect.
 
+Runtime Resources
+=================
+
+The configuration mode (``cmode``) of a resource tells when a new size takes
+effect. The default, ``driverinit``, is described above. A driver may register
+a resource as ``runtime`` with ``devl_resource_runtime_register()``, then
+a new size takes effect immediately: the driver applies it right away, or
+fails the request with nothing changed.
+
+The driver owns the size of a ``runtime`` resource. There is no ``size_new``,
+``size`` is the current size reported by the driver, which may also change it
+on its own, e.g. a device reset may restore the default size. ``occ`` stays
+the current usage, if the driver reports it.
+
+Every device-level resource reports its cmode in
+``DEVLINK_ATTR_RESOURCE_CMODE``, like params report the cmode of each value.
+Port-level resources can't be set, they report no cmode.
+
 Port-level Resources and Full Dump
 ==================================
 
