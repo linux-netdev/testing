@@ -6,6 +6,7 @@
 #include "ice_lib.h"
 #include "ice_fltr.h"
 #include "virt/allowlist.h"
+#include "devlink/resource.h"
 
 /* Public functions which may be accessed by all driver files */
 
@@ -261,7 +262,7 @@ static int ice_vf_reconfig_vsi(struct ice_vf *vf)
 {
 	struct ice_vsi *vsi = ice_get_vf_vsi(vf);
 	struct ice_pf *pf = vf->pf;
-	int err;
+	int prev_qs, err;
 
 	if (WARN_ON(!vsi))
 		return -EINVAL;
@@ -271,7 +272,15 @@ static int ice_vf_reconfig_vsi(struct ice_vf *vf)
 	ice_vsi_decfg(vsi);
 	ice_fltr_remove_all(vsi);
 
+	prev_qs = vf->num_vf_qs;
 	err = ice_vsi_cfg(vsi);
+	if (err && vf->num_req_qs && vf->num_req_qs != prev_qs) {
+		dev_warn(ice_pf_to_dev(pf), "VF %u got no room for %u queues, keeping %u\n",
+			 vf->vf_id, vf->num_req_qs, prev_qs);
+		vf->num_req_qs = 0;
+		vf->num_vf_qs = prev_qs;
+		err = ice_vsi_cfg(vsi);
+	}
 	if (err) {
 		dev_err(ice_pf_to_dev(pf),
 			"Failed to reconfigure the VF%u's VSI, error %d\n",
@@ -794,6 +803,8 @@ void ice_reset_all_vfs(struct ice_pf *pf)
 		ice_eswitch_detach_vf(pf, vf);
 		vf->driver_caps = 0;
 		ice_vc_set_default_allowlist(vf);
+		/* the VSI rebuild applies what a deferred reset was for */
+		clear_bit(ICE_VF_STATE_NEEDS_RESET, vf->vf_states);
 
 		ice_vf_fdir_exit(vf);
 		ice_vf_fdir_init(vf);
@@ -807,6 +818,8 @@ void ice_reset_all_vfs(struct ice_pf *pf)
 		if (ice_vf_rebuild_vsi(vf)) {
 			dev_err(dev, "VF %u VSI rebuild failed, leaving VF disabled\n",
 				vf->vf_id);
+			/* INIT stays clear, but let a VFLR reset the VF */
+			clear_bit(ICE_VF_STATE_DIS, vf->vf_states);
 			mutex_unlock(&vf->cfg_lock);
 			continue;
 		}
@@ -936,6 +949,8 @@ int ice_reset_vf(struct ice_vf *vf, u32 flags)
 
 	/* Set VF disable bit state here, before triggering reset */
 	set_bit(ICE_VF_STATE_DIS, vf->vf_states);
+	/* this reset applies what a deferred reset was requested for */
+	clear_bit(ICE_VF_STATE_NEEDS_RESET, vf->vf_states);
 	ice_trigger_vf_reset(vf, flags & ICE_VF_RESET_VFLR, false);
 
 	vsi = ice_get_vf_vsi(vf);
@@ -1014,6 +1029,19 @@ out_unlock:
 }
 
 /**
+ * ice_schedule_vf_reset - reset VF, deferred to next service_task context
+ * @vf: VF to reset
+ */
+void ice_schedule_vf_reset(struct ice_vf *vf)
+{
+	set_bit(ICE_VF_STATE_NEEDS_RESET, vf->vf_states);
+	/* pairs with test_and_clear_bit() in ice_handle_deferred_vf_reset() */
+	smp_mb__after_atomic();
+	set_bit(ICE_VF_RESET_PENDING, vf->pf->state);
+	ice_service_task_schedule(vf->pf);
+}
+
+/**
  * ice_set_vf_state_dis - Set VF state to disabled
  * @vf: pointer to the VF structure
  */
@@ -1021,6 +1049,8 @@ void ice_set_vf_state_dis(struct ice_vf *vf)
 {
 	ice_set_vf_state_qs_dis(vf);
 	vf->vf_ops->clear_reset_state(vf);
+	/* until ice_reset_all_vfs() rebuilds the VF */
+	set_bit(ICE_VF_STATE_DIS, vf->vf_states);
 }
 
 /* Private functions only accessed from other virtualization files */
@@ -1067,6 +1097,8 @@ void ice_deinitialize_vf_entry(struct ice_vf *vf)
 {
 	struct ice_pf *pf = vf->pf;
 
+	ice_free_rss_lut_vf(vf);
+
 	if (!ice_is_feature_supported(pf, ICE_F_MBX_LIMIT))
 		list_del(&vf->mbx_info.list_entry);
 }
@@ -1086,6 +1118,54 @@ void ice_dis_vf_qs(struct ice_vf *vf)
 	if (vsi->rxq_map)
 		ice_vsi_stop_all_rx_rings(vsi);
 	ice_set_vf_state_qs_dis(vf);
+}
+
+/**
+ * ice_vf_max_contig_qs - get the most queues VF could get in one range
+ * @vf: pointer to the VF info
+ * @vsi: VSI of the VF
+ *
+ * Scattered queue mapping is not implemented for VFs. Queues of the VF count
+ * as free, as VSI rebuild releases them before it takes the new range.
+ *
+ * Return: length of the longest range of free Tx queues and Rx queues,
+ * or -ENOMEM.
+ */
+int ice_vf_max_contig_qs(struct ice_vf *vf, struct ice_vsi *vsi)
+{
+	struct ice_pf *pf = vf->pf;
+	unsigned long *txqs, *rxqs;
+	int max_tx = 0, max_rx = 0;
+	int b, e;
+
+	txqs = bitmap_alloc(pf->max_pf_txqs, GFP_KERNEL);
+	rxqs = bitmap_alloc(pf->max_pf_rxqs, GFP_KERNEL);
+	if (!txqs || !rxqs) {
+		bitmap_free(txqs);
+		bitmap_free(rxqs);
+		return -ENOMEM;
+	}
+
+	scoped_guard(mutex, &pf->avail_q_mutex) {
+		bitmap_copy(txqs, pf->avail_txqs, pf->max_pf_txqs);
+		bitmap_copy(rxqs, pf->avail_rxqs, pf->max_pf_rxqs);
+	}
+	if (vsi->txq_map && vsi->rxq_map) {
+		for (int i = 0; i < vsi->alloc_txq; i++)
+			clear_bit(vsi->txq_map[i], txqs);
+		for (int i = 0; i < vsi->alloc_rxq; i++)
+			clear_bit(vsi->rxq_map[i], rxqs);
+	}
+
+	for_each_clear_bitrange(b, e, txqs, pf->max_pf_txqs)
+		max_tx = max(max_tx, e - b);
+	for_each_clear_bitrange(b, e, rxqs, pf->max_pf_rxqs)
+		max_rx = max(max_rx, e - b);
+
+	bitmap_free(txqs);
+	bitmap_free(rxqs);
+
+	return min(max_tx, max_rx);
 }
 
 /**
@@ -1453,4 +1533,61 @@ void ice_vf_update_mac_lldp_num(struct ice_vf *vf, struct ice_vsi *vsi,
 
 	if (was_ena != is_ena)
 		ice_vsi_cfg_sw_lldp(vsi, false, is_ena);
+}
+
+void ice_init_vf_devlink(struct ice_vf *vf)
+{
+	struct devlink *pf_devlink = priv_to_devlink(vf->pf);
+	static const struct devlink_ops noop = {};
+	struct devlink *devlink;
+	int err;
+
+	lockdep_assert_held(&vf->pf->vfs.table_lock);
+
+	/* no VF pci_dev when the VFs were not scanned, e.g. on s390 */
+	if (!vf->vfdev)
+		return;
+
+	devlink = devlink_alloc_drv(&noop, 0, &vf->vfdev->dev,
+				    ice_pf_to_dev(vf->pf)->driver);
+	if (!devlink) {
+		err = -ENOMEM;
+		goto err_warn;
+	}
+
+	scoped_guard(devl, pf_devlink)
+		err = devl_nested_devlink_set(pf_devlink, devlink);
+	if (err)
+		goto err_free;
+
+	vf->devlink = devlink;
+	scoped_guard(devl, devlink) {
+		ice_devlink_vf_resources_register(vf);
+		devl_register(devlink);
+	}
+
+	return;
+
+err_free:
+	devlink_free(devlink);
+err_warn:
+	dev_warn(ice_pf_to_dev(vf->pf), "VF %u has no devlink instance, its RSS LUT can't be changed: %pe\n",
+		 vf->vf_id, ERR_PTR(err));
+}
+
+void ice_deinit_vf_devlink(struct ice_vf *vf)
+{
+	struct devlink *devlink = vf->devlink;
+
+	lockdep_assert_held(&vf->pf->vfs.table_lock);
+
+	if (!devlink)
+		return;
+
+	vf->devlink = NULL;
+	scoped_guard(devl, devlink) {
+		devl_unregister(devlink);
+		devl_resources_unregister(devlink);
+	}
+	devlink_free(devlink);
 }
