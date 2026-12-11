@@ -455,6 +455,7 @@ ice_devlink_reload_empr_start(struct ice_pf *pf,
 static void ice_devlink_reinit_down(struct ice_pf *pf)
 {
 	/* No need to take devl_lock, it's already taken by devlink API */
+	set_bit(ICE_FLAG_DEVLINK_RELOAD_INCOMPLETE, pf->flags);
 	ice_unload(pf);
 	rtnl_lock();
 	ice_vsi_decfg(ice_get_main_vsi(pf));
@@ -1315,6 +1316,7 @@ static int ice_devlink_reinit_up(struct ice_pf *pf)
 	if (err)
 		goto err_load;
 
+	clear_bit(ICE_FLAG_DEVLINK_RELOAD_INCOMPLETE, pf->flags);
 	return 0;
 
 err_load:
