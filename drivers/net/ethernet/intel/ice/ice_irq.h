@@ -32,5 +32,5 @@ struct msi_map ice_alloc_irq(struct ice_pf *pf, bool dyn_only);
 void ice_free_irq(struct ice_pf *pf, struct msi_map map);
 
 int ice_virt_get_irqs(struct ice_pf *pf, u32 needed);
-void ice_virt_free_irqs(struct ice_pf *pf, u32 index, u32 irqs);
+void ice_virt_free_irqs(struct ice_pf *pf, int index, u32 irqs);
 #endif
