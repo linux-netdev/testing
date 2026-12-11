@@ -359,6 +359,11 @@ static int airoha_npu_ppe_init(struct airoha_npu *npu)
 	struct ppe_mbox_data *ppe_data;
 	int err;
 
+	if (npu->stats) {
+		devm_iounmap(npu->dev, npu->stats);
+		npu->stats = NULL;
+	}
+
 	ppe_data = kzalloc_obj(*ppe_data);
 	if (!ppe_data)
 		return -ENOMEM;
