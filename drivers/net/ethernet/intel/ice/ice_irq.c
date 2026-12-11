@@ -269,8 +269,12 @@ int ice_virt_get_irqs(struct ice_pf *pf, u32 needed)
  * @index: first index to be free
  * @irqs: number of irqs to free
  */
-void ice_virt_free_irqs(struct ice_pf *pf, u32 index, u32 irqs)
+void ice_virt_free_irqs(struct ice_pf *pf, int index, u32 irqs)
 {
+	/* nothing to free after a failed ice_virt_get_irqs() */
+	if (index < 0)
+		return;
+
 	bitmap_clear(pf->virt_irq_tracker.bm, index - pf->virt_irq_tracker.base,
 		     irqs);
 }
