@@ -3448,6 +3448,10 @@ static int __skb_send_sock(struct sock *sk, struct sk_buff *skb, int offset,
 	unsigned short fragidx;
 	int slen, ret;
 
+	if (unlikely(!skb_frags_readable(skb)) && len > 0 &&
+	    offset > (int)skb_headlen(skb) - len)
+		return -EFAULT;
+
 do_frag_list:
 
 	/* Deal with head data */
@@ -5711,6 +5715,9 @@ __skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len,
 		offset += copy;
 	}
 
+	if (unlikely(!skb_frags_readable(skb)))
+		return -EFAULT;
+
 	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
 		int end;
 
@@ -6699,7 +6706,11 @@ bool skb_try_coalesce(struct sk_buff *to, struct sk_buff *from,
 	if (skb_frags_readable(from) != skb_frags_readable(to))
 		return false;
 
-	if (len <= skb_tailroom(to) && skb_frags_readable(from)) {
+	if (unlikely(!skb_frags_readable(from))) {
+		/* Avoid stealing @from's head page into unreadable @to. */
+		if (skb_headlen(from))
+			return false;
+	} else if (len <= skb_tailroom(to)) {
 		if (len) {
 			if (unlikely(skb_copy_bits(from, 0,
 						   skb_tail_pointer(to),
