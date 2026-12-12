@@ -6750,7 +6750,7 @@ static int __maybe_unused macb_suspend(struct device *dev)
 	u32 tmp, ifa_local;
 	unsigned int q;
 
-	if (!device_may_wakeup(&bp->netdev->dev))
+	if (!device_may_wakeup(dev))
 		phy_exit(bp->phy);
 
 	if (!netif_running(netdev))
@@ -6863,7 +6863,7 @@ static int __maybe_unused macb_resume(struct device *dev)
 	unsigned long flags;
 	unsigned int q;
 
-	if (!device_may_wakeup(&bp->netdev->dev))
+	if (!device_may_wakeup(dev))
 		phy_init(bp->phy);
 
 	if (!netif_running(netdev))
