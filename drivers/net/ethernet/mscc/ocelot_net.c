@@ -1555,10 +1555,13 @@ ocelot_netdevice_lag_changeupper(struct net_device *dev,
 	int err = NOTIFY_DONE;
 
 	netdev_for_each_lower_dev(dev, lower, iter) {
-		struct ocelot_port_private *priv = netdev_priv(lower);
-		struct ocelot_port *ocelot_port = &priv->port;
+		struct ocelot_port_private *priv;
 
-		if (ocelot_port->bond != dev)
+		if (!ocelot_netdevice_dev_check(lower))
+			continue;
+
+		priv = netdev_priv(lower);
+		if (priv->port.bond != dev)
 			return NOTIFY_OK;
 
 		err = ocelot_netdevice_changeupper(lower, dev, info);
@@ -1592,10 +1595,13 @@ ocelot_netdevice_lag_prechangeupper(struct net_device *dev,
 	int err = NOTIFY_DONE;
 
 	netdev_for_each_lower_dev(dev, lower, iter) {
-		struct ocelot_port_private *priv = netdev_priv(lower);
-		struct ocelot_port *ocelot_port = &priv->port;
+		struct ocelot_port_private *priv;
 
-		if (ocelot_port->bond != dev)
+		if (!ocelot_netdevice_dev_check(lower))
+			continue;
+
+		priv = netdev_priv(lower);
+		if (priv->port.bond != dev)
 			return NOTIFY_OK;
 
 		err = ocelot_netdevice_prechangeupper(dev, lower, info);
