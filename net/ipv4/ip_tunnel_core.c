@@ -1029,6 +1029,14 @@ static int ip6_tun_build_state(struct net *net, struct nlattr *attr,
 		return err;
 	}
 
+#ifdef CONFIG_DST_CACHE
+	err = dst_cache_init(&tun_info->dst_cache, GFP_KERNEL);
+	if (err) {
+		lwtstate_free(new_state);
+		return err;
+	}
+#endif
+
 	if (tb[LWTUNNEL_IP6_ID])
 		tun_info->key.tun_id = nla_get_be64(tb[LWTUNNEL_IP6_ID]);
 
@@ -1096,6 +1104,7 @@ static int ip6_tun_encap_nlsize(struct lwtunnel_state *lwtstate)
 
 static const struct lwtunnel_encap_ops ip6_tun_lwt_ops = {
 	.build_state = ip6_tun_build_state,
+	.destroy_state = ip_tun_destroy_state,
 	.fill_encap = ip6_tun_fill_encap_info,
 	.get_encap_size = ip6_tun_encap_nlsize,
 	.cmp_encap = ip_tun_cmp_encap,
