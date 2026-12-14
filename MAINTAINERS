@@ -18126,6 +18126,15 @@ L:	linux-watchdog@vger.kernel.org
 S:	Maintained
 F:	drivers/watchdog/menz69_wdt.c
 
+MEN Z087 ETHERNET ADAPTER DRIVER
+M:	Jose Javier Rodriguez Barbarin <dev-josejavier.rodriguez@duagon.com>
+R:	Filip Jensen <dev-Felipe.Jensen@duagon.com>
+L:	netdev@vger.kernel.org
+S:	Maintained
+F:	drivers/net/ethernet/men/Kconfig
+F:	drivers/net/ethernet/men/Makefile
+F:	drivers/net/ethernet/men/z87/*
+
 MESON AO CEC DRIVER FOR AMLOGIC SOCS
 M:	Neil Armstrong <neil.armstrong@linaro.org>
 L:	linux-media@vger.kernel.org
