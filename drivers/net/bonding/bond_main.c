@@ -2760,7 +2760,9 @@ static int bond_miimon_inspect(struct bonding *bond)
 	struct list_head *iter;
 	struct slave *slave;
 
-	if (BOND_MODE(bond) == BOND_MODE_ACTIVEBACKUP) {
+	if (BOND_MODE(bond) == BOND_MODE_ACTIVEBACKUP ||
+	    BOND_MODE(bond) == BOND_MODE_ROUNDROBIN ||
+	    BOND_MODE(bond) == BOND_MODE_BROADCAST) {
 		ignore_updelay = !rcu_dereference(bond->curr_active_slave);
 	} else {
 		struct bond_up_slave *usable_slaves;
