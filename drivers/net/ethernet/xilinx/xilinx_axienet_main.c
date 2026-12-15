@@ -960,14 +960,12 @@ axienet_start_xmit_dmaengine(struct sk_buff *skb, struct net_device *ndev)
 	struct axienet_local *lp = netdev_priv(ndev);
 	u32 app_metadata[DMA_NUM_APP_WORDS] = {0};
 	struct skbuf_dma_descriptor *skbuf_dma;
-	struct dma_device *dma_dev;
 	struct netdev_queue *txq;
 	u32 csum_start_off;
 	u32 csum_index_off;
 	int sg_len;
 	int ret;
 
-	dma_dev = lp->tx_chan->device;
 	sg_len = skb_shinfo(skb)->nr_frags + 1;
 	if (CIRC_SPACE(lp->tx_ring_head, lp->tx_ring_tail, TX_BD_NUM_MAX) <= 1) {
 		netif_stop_queue(ndev);
@@ -1005,9 +1003,10 @@ axienet_start_xmit_dmaengine(struct sk_buff *skb, struct net_device *ndev)
 		app_metadata[0] |= 2; /* Tx Full Checksum Offload Enabled */
 	}
 
-	dma_tx_desc = dma_dev->device_prep_slave_sg(lp->tx_chan, skbuf_dma->sgl,
-			sg_len, DMA_MEM_TO_DEV,
-			DMA_PREP_INTERRUPT, (void *)app_metadata);
+	dma_tx_desc = dmaengine_prep_slave_sg_context(lp->tx_chan, skbuf_dma->sgl,
+						      sg_len, DMA_MEM_TO_DEV,
+						      DMA_PREP_INTERRUPT,
+						      (void *)app_metadata);
 	if (!dma_tx_desc)
 		goto xmit_error_unmap_sg;
 
