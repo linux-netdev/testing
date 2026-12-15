@@ -1310,10 +1310,18 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 static void roccet_control(struct sock *sk, u32 ack, int flag,
 			   const struct rate_sample *rs)
 {
+	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
 
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 	enum roccet_state prev_state = ca->state;
+
+	/* ACKs can arrive before ->init() has run (the SYN-ACK is processed
+	 * as an ACK before tcp_finish_connect()), so stay out of the state
+	 * machine until roccet_reset() has set the RTT state up.
+	 */
+	if (!icsk->icsk_ca_initialized)
+		return;
 
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);
