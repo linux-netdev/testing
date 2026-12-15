@@ -1065,9 +1065,10 @@ test_ns_diff_local_vm_connect_to_local_host_fails() {
 	return "${KSFT_FAIL}"
 }
 
-__test_loopback_two_netns() {
+__test_loopback_two_netns_sotype() {
 	local ns0=$1
 	local ns1=$2
+	local sotype=$3
 	local port=12345
 	local result
 	local pid
@@ -1077,12 +1078,16 @@ __test_loopback_two_netns() {
 	log_host "Launching socat in ns ${ns1}"
 	outfile=$(mktemp)
 
-	ip netns exec "${ns1}" socat VSOCK-LISTEN:"${port}" STDOUT > "${outfile}" 2>/dev/null &
+	ip netns exec "${ns1}" \
+		socat VSOCK-LISTEN:"${port},socktype=${sotype}" STDOUT \
+		> "${outfile}" 2>/dev/null &
 	pid=$!
 	host_wait_for_listener "${ns1}" "${port}" "vsock"
 
 	log_host "Launching socat in ns ${ns0}"
-	echo TEST | ip netns exec "${ns0}" socat STDIN VSOCK-CONNECT:1:"${port}" 2>/dev/null
+	echo TEST | ip netns exec "${ns0}" \
+		socat STDIN VSOCK-CONNECT:1:"${port},socktype=${sotype}" \
+		2>/dev/null
 	terminate_pids "${pid}"
 
 	result=$(cat "${outfile}")
@@ -1093,6 +1098,16 @@ __test_loopback_two_netns() {
 	fi
 
 	return 1
+}
+
+__test_loopback_two_netns() {
+	local -r SOCK_STREAM=1
+	local rc0
+
+	__test_loopback_two_netns_sotype "$@" "$SOCK_STREAM"
+	rc0=$?
+
+	return "$rc0"
 }
 
 test_ns_diff_global_to_local_loopback_local_fails() {
