@@ -3815,7 +3815,6 @@ static int macb_close(struct net_device *netdev)
 
 	spin_lock_irqsave(&bp->lock, flags);
 	macb_reset_hw(bp);
-	netif_carrier_off(netdev);
 	spin_unlock_irqrestore(&bp->lock, flags);
 
 	macb_free(bp->ctx);
@@ -6661,8 +6660,6 @@ static int macb_probe(struct platform_device *pdev)
 	err = macb_mii_init(bp);
 	if (err)
 		goto err_out_phy_exit;
-
-	netif_carrier_off(netdev);
 
 	err = macb_alloc_tieoff(bp);
 	if (err)
