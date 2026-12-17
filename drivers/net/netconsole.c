@@ -110,18 +110,19 @@ static bool netconsole_kernel_dying(void)
 	return oops_in_progress || test_taint(TAINT_DIE);
 }
 
+static DEFINE_SPINLOCK(target_list_lock);
+static DEFINE_MUTEX(target_cleanup_list_lock);
+
 /* Linked list of all configured targets */
-static LIST_HEAD(target_list);
+static struct list_head target_list __guarded_by(&target_list_lock) =
+	LIST_HEAD_INIT(target_list);
 /* target_cleanup_list is used to track targets that need to be cleaned outside
  * of target_list_lock. It should be cleaned in the same function it is
  * populated.
  */
-static LIST_HEAD(target_cleanup_list);
-
-/* This needs to be a spinlock because write_msg() cannot sleep */
-static DEFINE_SPINLOCK(target_list_lock);
-/* This needs to be a mutex because netpoll_cleanup might sleep */
-static DEFINE_MUTEX(target_cleanup_list_lock);
+static struct list_head target_cleanup_list
+	__guarded_by(&target_cleanup_list_lock) =
+	LIST_HEAD_INIT(target_cleanup_list);
 
 static struct workqueue_struct *netconsole_wq;
 
@@ -294,11 +295,13 @@ static void netconsole_target_put(struct netconsole_target *nt)
 }
 
 static void dynamic_netconsole_mutex_lock(void)
+	__acquires(&dynamic_netconsole_mutex)
 {
 	mutex_lock(&dynamic_netconsole_mutex);
 }
 
 static void dynamic_netconsole_mutex_unlock(void)
+	__releases(&dynamic_netconsole_mutex)
 {
 	mutex_unlock(&dynamic_netconsole_mutex);
 }
@@ -1493,6 +1496,7 @@ static int calc_userdata_len(struct netconsole_target *nt)
 }
 
 static int update_userdata(struct netconsole_target *nt)
+	__must_hold(&dynamic_netconsole_mutex)
 {
 	struct netcons_userdata *new = NULL;
 	struct netcons_userdata *old;
@@ -2814,6 +2818,17 @@ static void free_param_target(struct netconsole_target *nt)
 	kfree(nt);
 }
 
+static void free_param_targets(void)
+	__context_unsafe(/* callers ensure nothing else can reach target_list */)
+{
+	struct netconsole_target *nt, *tmp;
+
+	list_for_each_entry_safe(nt, tmp, &target_list, list) {
+		list_del(&nt->list);
+		free_param_target(nt);
+	}
+}
+
 /* Register the console of an enabled @nt, @flags can request CON_PRINTBUFFER.
  * If that fails, disable @nt, as it would not print anything.
  */
@@ -2865,7 +2880,7 @@ static void netconsole_unregister_console(struct netconsole_target *nt)
 static int __init init_netconsole(void)
 {
 	int err;
-	struct netconsole_target *nt, *tmp;
+	struct netconsole_target *nt;
 	unsigned int count = 0;
 	unsigned long flags;
 	char *target_config;
@@ -2921,10 +2936,7 @@ fail:
 	 * from the boot/module option exist here). Skipping the list
 	 * lock is safe here, and netpoll_cleanup() will sleep.
 	 */
-	list_for_each_entry_safe(nt, tmp, &target_list, list) {
-		list_del(&nt->list);
-		free_param_target(nt);
-	}
+	free_param_targets();
 
 	if (netconsole_wq)
 		destroy_workqueue(netconsole_wq);
@@ -2934,8 +2946,6 @@ fail:
 
 static void __exit cleanup_netconsole(void)
 {
-	struct netconsole_target *nt, *tmp;
-
 	dynamic_netconsole_exit();
 	unregister_netdevice_notifier(&netconsole_netdev_notifier);
 	flush_workqueue(netconsole_wq);
@@ -2948,10 +2958,7 @@ static void __exit cleanup_netconsole(void)
 	 * destroy them. Skipping the list lock is safe here, and
 	 * netpoll_cleanup() will sleep.
 	 */
-	list_for_each_entry_safe(nt, tmp, &target_list, list) {
-		list_del(&nt->list);
-		free_param_target(nt);
-	}
+	free_param_targets();
 
 	destroy_workqueue(netconsole_wq);
 }
