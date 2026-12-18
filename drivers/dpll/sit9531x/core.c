@@ -378,8 +378,9 @@ int sit9531x_input_enable(struct sit9531x_dev *sitdev, u8 index)
 /*
  * Output Hi-Z control: each slot has three force/state pairs on Page 0x03,
  * for the differential path and the CMOS OutP and OutN pads. The tri-state
- * buffers sit after the output driver, independent of the pad selection.
- * ODRn_MISC0 bits 3:2 distinguish a CMOS output from a differential one.
+ * buffers sit after the output driver, independent of the pad selection, and
+ * a mute writes all three. ODRn_MISC0 bits 3:2 distinguish a CMOS output from
+ * a differential one.
  *
  *   slot 0-7 :
  *     DIFF 0xF2/0xF3   CMOS OutP 0xF8/0xF9   CMOS OutN 0xF6/0xF7
@@ -479,17 +480,30 @@ static int sit9531x_hiz_pair_forced(struct sit9531x_dev *sitdev,
 	return 0;
 }
 
+/* Check if the mute state is read from Hi-Z pair @i of @out */
+static bool sit9531x_hiz_pair_used(const struct sit9531x_out *out, int i)
+{
+	if (!out->cmos)
+		return i == SIT9531X_HIZ_DIFF;
+	if (i == SIT9531X_HIZ_CMOS_P)
+		return out->cmos & SIT9531X_OUT_CMOS_ENP;
+
+	return i == SIT9531X_HIZ_CMOS_N && (out->cmos & SIT9531X_OUT_CMOS_ENN);
+}
+
 static int sit9531x_output_forced_hiz(struct sit9531x_dev *sitdev,
 				      u8 out_idx, bool *muted, bool *part)
 {
+	const struct sit9531x_out *out = &sitdev->out[out_idx];
 	struct sit9531x_hiz_pair p[SIT9531X_HIZ_PAIRS];
 	bool pad_p, pad_n;
+	u8 keep;
 	int rc;
 
 	sit9531x_output_get_hiz_regs(sitdev->info->clkout_map[out_idx], p);
 
 	*part = false;
-	if (!sitdev->out[out_idx].cmos)
+	if (!out->cmos)
 		return sit9531x_hiz_pair_forced(sitdev,
 						&p[SIT9531X_HIZ_DIFF], muted);
 
@@ -501,47 +515,93 @@ static int sit9531x_output_forced_hiz(struct sit9531x_dev *sitdev,
 		return rc;
 
 	/* CMOS on one pad: the other is not driven, its Hi-Z does not count */
-	if (!(sitdev->out[out_idx].cmos & SIT9531X_OUT_CMOS_ENN)) {
+	if (!(out->cmos & SIT9531X_OUT_CMOS_ENN)) {
 		*muted = pad_p;
 		return 0;
 	}
-	if (!(sitdev->out[out_idx].cmos & SIT9531X_OUT_CMOS_ENP)) {
+	if (!(out->cmos & SIT9531X_OUT_CMOS_ENP)) {
 		*muted = pad_n;
 		return 0;
 	}
 
+	/* A pad the loaded configuration forces is not a part mute */
+	keep = out->hiz_mask & ~out->hiz_state;
 	*muted = pad_p && pad_n;
-	*part = pad_p != pad_n;
+	*part = pad_p != pad_n &&
+		!(keep & BIT(pad_p ? SIT9531X_HIZ_CMOS_P :
+				     SIT9531X_HIZ_CMOS_N));
 
 	return 0;
 }
 
-#define SIT9531X_LOOP_LOCK_TRIES	3
-
-/* Close the loops and lock the debug block without committing */
-static void sit9531x_prg_abort(struct sit9531x_dev *sitdev)
+/* Re-read an output's mute state. Caller must hold sitdev->multiop_lock. */
+int sit9531x_output_state_refresh(struct sit9531x_dev *sitdev, u8 out_idx)
 {
-	int rc = -EIO;
-	u8 attempt;
+	bool muted, part;
+	int rc;
 
-	for (attempt = 0; attempt < SIT9531X_LOOP_LOCK_TRIES; attempt++) {
-		rc = sit9531x_write_u8(sitdev, SIT9531X_REG_PRG_DIR_GEN,
-				       SIT9531X_LOOP_LOCK);
-		if (!rc)
-			break;
-		usleep_range(1000, 2000);
-	}
+	lockdep_assert_held(&sitdev->multiop_lock);
+
+	rc = sit9531x_output_forced_hiz(sitdev, out_idx, &muted, &part);
 	if (rc)
-		dev_err(sitdev->dev,
-			"output loops left unlocked after a failed entry: %d\n",
-			rc);
+		return rc;
 
-	sitdev->loops_open = !!rc;
-	/* The settling time after loop lock, as on the regular exit */
-	msleep(100);
-	sit9531x_write_u8(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
-			  SIT9531X_DEBUG_LOCK_VAL);
+	/* An output no PLL drives is not driven, whatever its pads */
+	sitdev->out[out_idx].enabled = sitdev->out[out_idx].routed && !muted;
+	sitdev->out[out_idx].part_muted = part;
+	sitdev->out[out_idx].state_stale = false;
+
+	return 0;
 }
+
+static int sit9531x_hiz_set_bit(struct sit9531x_dev *sitdev,
+				unsigned int reg, u8 bit, bool set)
+{
+	u8 cur, new_val;
+	int rc;
+
+	rc = sit9531x_read_u8(sitdev, reg, &cur);
+	if (rc)
+		return rc;
+
+	new_val = set ? (cur | BIT(bit)) : (cur & ~BIT(bit));
+
+	return sit9531x_write_u8(sitdev, reg, new_val);
+}
+
+/*
+ * The Page 3 debug key opens every debug register of the output system while
+ * it holds the unlock value.
+ */
+static int sit9531x_outsys_debug_open(struct sit9531x_dev *sitdev)
+{
+	int rc, lock_rc;
+
+	rc = sit9531x_write_u8(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
+			       SIT9531X_DEBUG_UNLOCK_VAL);
+	if (rc) {
+		lock_rc = sit9531x_write_close(sitdev,
+					       SIT9531X_REG_OUTSYS_DEBUG,
+					       SIT9531X_DEBUG_LOCK_VAL);
+		sitdev->outsys_key_pending = !!lock_rc;
+	}
+
+	return rc;
+}
+
+static void sit9531x_outsys_debug_close(struct sit9531x_dev *sitdev)
+{
+	int rc;
+
+	rc = sit9531x_write_close(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
+				  SIT9531X_DEBUG_LOCK_VAL);
+	sitdev->outsys_key_pending = !!rc;
+	if (rc)
+		dev_warn(sitdev->dev, "output debug block left unlocked: %d\n",
+			 rc);
+}
+
+#define SIT9531X_LOOP_LOCK_TRIES	3
 
 /*
  * Leave PRG_CMD: re-lock the loops and close the debug window. The sleep, after
@@ -550,7 +610,7 @@ static void sit9531x_prg_abort(struct sit9531x_dev *sitdev)
  */
 static int sit9531x_prg_relock(struct sit9531x_dev *sitdev)
 {
-	int rc = 0, close_rc;
+	int rc = 0;
 	u8 attempt;
 
 	for (attempt = 0; attempt < SIT9531X_LOOP_LOCK_TRIES; attempt++) {
@@ -570,16 +630,7 @@ static int sit9531x_prg_relock(struct sit9531x_dev *sitdev)
 	if (!rc)
 		msleep(100);
 
-	/*
-	 * The debug key register unlocks every debug register while it holds
-	 * the unlock value.
-	 */
-	close_rc = sit9531x_write_close(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
-					SIT9531X_DEBUG_LOCK_VAL);
-	if (close_rc)
-		dev_warn(sitdev->dev,
-			 "output debug block left unlocked after programming: %d\n",
-			 close_rc);
+	sit9531x_outsys_debug_close(sitdev);
 
 	return rc;
 }
@@ -587,20 +638,11 @@ static int sit9531x_prg_relock(struct sit9531x_dev *sitdev)
 /* Retry a failed loop re-lock with the debug window open, as the first try */
 static int sit9531x_prg_relock_retry(struct sit9531x_dev *sitdev)
 {
-	int rc, lock_rc;
+	int rc;
 
-	rc = sit9531x_write_u8(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
-			       SIT9531X_DEBUG_UNLOCK_VAL);
-	if (rc) {
-		lock_rc = sit9531x_write_close(sitdev,
-					       SIT9531X_REG_OUTSYS_DEBUG,
-					       SIT9531X_DEBUG_LOCK_VAL);
-		if (lock_rc)
-			dev_warn(sitdev->dev,
-				 "output debug block left unlocked: %d\n",
-				 lock_rc);
+	rc = sit9531x_outsys_debug_open(sitdev);
+	if (rc)
 		return rc;
-	}
 
 	return sit9531x_prg_relock(sitdev);
 }
@@ -649,30 +691,21 @@ static int sit9531x_prg_commit(struct sit9531x_dev *sitdev)
 }
 
 /*
- * Unlock the Page 3 debug registers and enter PRG_CMD; output-system writes
- * take effect only in this state.
+ * Open the Page 3 debug window and enter PRG_CMD; the output divider takes
+ * effect only in this state.
  */
 static int sit9531x_prg_enter(struct sit9531x_dev *sitdev)
 {
-	int rc, lock_rc;
+	int rc;
 
-	rc = sit9531x_write_u8(sitdev, SIT9531X_REG_OUTSYS_DEBUG,
-			       SIT9531X_DEBUG_UNLOCK_VAL);
-	if (rc) {
-		lock_rc = sit9531x_write_close(sitdev,
-					       SIT9531X_REG_OUTSYS_DEBUG,
-					       SIT9531X_DEBUG_LOCK_VAL);
-		if (lock_rc)
-			dev_warn(sitdev->dev,
-				 "output debug block left unlocked: %d\n",
-				 lock_rc);
+	rc = sit9531x_outsys_debug_open(sitdev);
+	if (rc)
 		return rc;
-	}
 
 	rc = sit9531x_write_u8(sitdev, SIT9531X_REG_PRG_DIR_GEN,
 			       SIT9531X_PRG_CMD_STATE);
 	if (rc) {
-		sit9531x_prg_abort(sitdev);
+		sit9531x_prg_relock(sitdev);
 		return rc;
 	}
 
@@ -695,6 +728,119 @@ static int sit9531x_prg_retry(struct sit9531x_dev *sitdev)
 		return rc;
 
 	return sit9531x_prg_commit(sitdev);
+}
+
+/*
+ * Set one Hi-Z pair to @mask/@state from @cur_mask/@cur_state, writing only the
+ * bits that differ. STATE goes first while the override stays on and last when
+ * it goes off, so the pad holds no other value for one I2C transfer.
+ */
+static int sit9531x_hiz_pair_put(struct sit9531x_dev *sitdev,
+				 const struct sit9531x_hiz_pair *p, bool mask,
+				 bool state, bool cur_mask, bool cur_state)
+{
+	int rc = 0;
+
+	if (mask && state != cur_state)
+		rc = sit9531x_hiz_set_bit(sitdev, p->state, p->bit, state);
+	if (!rc && mask != cur_mask)
+		rc = sit9531x_hiz_set_bit(sitdev, p->mask, p->bit, mask);
+	if (!rc && !mask && state != cur_state)
+		rc = sit9531x_hiz_set_bit(sitdev, p->state, p->bit, state);
+
+	return rc;
+}
+
+/*
+ * Mute every Hi-Z pair of a slot, or unmute it: put back on each pair the
+ * MASK and STATE bits in @out->hiz_mask and @out->hiz_state. The force
+ * registers are outside the NVM, so no directive is written, as in
+ * Output_Disable_Control_HiZ.py. Caller must hold the debug window open.
+ */
+static int sit9531x_output_hiz_write(struct sit9531x_dev *sitdev, u8 slot,
+				     bool mute, const struct sit9531x_out *out)
+{
+	u8 mask[SIT9531X_HIZ_PAIRS], state[SIT9531X_HIZ_PAIRS];
+	struct sit9531x_hiz_pair p[SIT9531X_HIZ_PAIRS];
+	int i, rc, undo_rc;
+
+	sit9531x_output_get_hiz_regs(slot, p);
+
+	for (i = 0; i < SIT9531X_HIZ_PAIRS; i++) {
+		rc = sit9531x_read_u8(sitdev, p[i].state, &state[i]);
+		if (rc)
+			return rc;
+		rc = sit9531x_read_u8(sitdev, p[i].mask, &mask[i]);
+		if (rc)
+			return rc;
+	}
+
+	for (i = 0; i < SIT9531X_HIZ_PAIRS; i++) {
+		bool cur_mask = mask[i] & BIT(p[i].bit);
+		bool cur_state = state[i] & BIT(p[i].bit);
+
+		/* A mute writes both bits, whatever they hold */
+		if (mute)
+			rc = sit9531x_hiz_pair_put(sitdev, &p[i], true, false,
+						   false, true);
+		else
+			rc = sit9531x_hiz_pair_put(sitdev, &p[i],
+						   out->hiz_mask & BIT(i),
+						   out->hiz_state & BIT(i),
+						   cur_mask, cur_state);
+		if (rc)
+			break;
+	}
+	if (!rc)
+		return 0;
+
+	/* Put back what the pairs held, both bits of each */
+	for (; i >= 0; i--) {
+		bool old_mask = mask[i] & BIT(p[i].bit);
+		bool old_state = state[i] & BIT(p[i].bit);
+
+		undo_rc = sit9531x_hiz_pair_put(sitdev, &p[i], old_mask,
+						old_state, !old_mask,
+						!old_state);
+		if (undo_rc)
+			dev_err(sitdev->dev,
+				"slot%u: Hi-Z override left part applied (%d)\n",
+				slot, undo_rc);
+	}
+
+	return rc;
+}
+
+/*
+ * Mute or unmute an output, then read its Hi-Z state back. Caller must hold
+ * sitdev->multiop_lock.
+ */
+int sit9531x_output_mute_set(struct sit9531x_dev *sitdev, u8 index, bool mute)
+{
+	const struct sit9531x_chip_info *info = sitdev->info;
+	int rc, state_rc;
+
+	lockdep_assert_held(&sitdev->multiop_lock);
+
+	if (index >= info->num_outputs)
+		return -EINVAL;
+
+	rc = sit9531x_outsys_debug_open(sitdev);
+	if (rc)
+		return rc;
+
+	rc = sit9531x_output_hiz_write(sitdev, info->clkout_map[index], mute,
+				       &sitdev->out[index]);
+	sit9531x_outsys_debug_close(sitdev);
+
+	state_rc = sit9531x_output_state_refresh(sitdev, index);
+	if (state_rc) {
+		sitdev->out[index].state_stale = true;
+		if (!rc)
+			rc = state_rc;
+	}
+
+	return rc;
 }
 
 static u16 sit9531x_prio_reg(u8 pll_idx, u8 slot)
@@ -2361,9 +2507,12 @@ static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
 static int sit9531x_out_state_fetch(struct sit9531x_dev *sitdev, u8 index)
 {
 	struct sit9531x_out *out = &sitdev->out[index];
+	u8 mask_val[SIT9531X_HIZ_PAIRS], state_val[SIT9531X_HIZ_PAIRS];
+	struct sit9531x_hiz_pair p[SIT9531X_HIZ_PAIRS];
 	u8 map_lo, map_hi, slot, bit, claimed;
-	bool muted, part;
-	int pll_idx;
+	bool muted, part, all_forced;
+	u8 forced = 0;
+	int pll_idx, i;
 	u16 mask;
 	int rc;
 
@@ -2373,11 +2522,44 @@ static int sit9531x_out_state_fetch(struct sit9531x_dev *sitdev, u8 index)
 	if (rc)
 		return rc;
 
+	out->hiz_mask = 0;
+	out->hiz_state = 0;
 	rc = sit9531x_output_forced_hiz(sitdev, index, &muted, &part);
 	if (rc)
 		return rc;
 
-	sitdev->out[index].part_muted = part;
+	sit9531x_output_get_hiz_regs(slot, p);
+	for (i = 0; i < SIT9531X_HIZ_PAIRS; i++) {
+		rc = sit9531x_read_u8(sitdev, p[i].mask, &mask_val[i]);
+		if (!rc)
+			rc = sit9531x_read_u8(sitdev, p[i].state,
+					      &state_val[i]);
+		if (rc)
+			return rc;
+		if ((mask_val[i] & BIT(p[i].bit)) &&
+		    !(state_val[i] & BIT(p[i].bit)))
+			forced |= BIT(i);
+	}
+	all_forced = muted && forced == GENMASK(SIT9531X_HIZ_PAIRS - 1, 0);
+
+	/*
+	 * Record what an unmute puts back on each Hi-Z pair: the bits found
+	 * here. A muted output with every pair forced, as a mute leaves it,
+	 * records no force; a muted one keeps the forces of pairs its mute is
+	 * not read from. The pad forced on a part-muted output is kept.
+	 */
+	for (i = 0; i < SIT9531X_HIZ_PAIRS; i++) {
+		if (state_val[i] & BIT(p[i].bit))
+			out->hiz_state |= BIT(i);
+		else if (all_forced ||
+			 (muted && sit9531x_hiz_pair_used(out, i)))
+			continue;
+		if (mask_val[i] & BIT(p[i].bit))
+			out->hiz_mask |= BIT(i);
+	}
+
+	sitdev->out[index].part_muted = false;
+	sitdev->out[index].state_stale = false;
 
 	/*
 	 * Each PLL page holds a 12-bit output-enable mask: OUT_MAP_LO bits 0-7
@@ -2868,6 +3050,8 @@ sit9531x_dev_chan_states_update(struct sit9531x_dev *sitdev)
 		sit9531x_prg_retry(sitdev);
 		if (bank && !sitdev->bank_pending)
 			dev_info(sitdev->dev, "output divider bank updated\n");
+	} else if (sitdev->outsys_key_pending) {
+		sit9531x_outsys_debug_close(sitdev);
 	}
 
 	for (i = 0; i < SIT9531X_NUM_PLLS; i++) {
@@ -3249,6 +3433,8 @@ static void sit9531x_dev_stop(struct sit9531x_dev *sitdev)
 		if (sitdev->loops_open)
 			dev_warn(sitdev->dev,
 				 "output loops left unlocked at removal\n");
+	} else if (sitdev->outsys_key_pending) {
+		sit9531x_outsys_debug_close(sitdev);
 	}
 	mutex_unlock(&sitdev->multiop_lock);
 }
@@ -3342,7 +3528,7 @@ static void sit9531x_dpll_pin_unregister(struct sit9531x_dpll_pin *pin)
 	 * Clear before unregistering: callbacks test it under the DPLL device
 	 * lock, which dpll_pin_unregister() also takes.
 	 */
-	pin->dpll_pin = NULL;
+	WRITE_ONCE(pin->dpll_pin, NULL);
 
 	dpll_pin_unregister(sitdpll->dpll_dev, dpll_pin, pin->ops, pin);
 	dpll_pin_put(dpll_pin, &pin->tracker);
@@ -3379,20 +3565,34 @@ static void sit9531x_dpll_pins_unregister(struct sit9531x_dpll *sitdpll)
 	}
 }
 
-/* Check if the pin class has a state callback, which the DPLL core requires */
+/*
+ * An output is registered when routed to this DPLL, whether or not it is
+ * driving.
+ */
 static bool sit9531x_dpll_pin_is_registrable(struct sit9531x_dpll *sitdpll,
 					     enum dpll_pin_direction dir,
 					     u8 index)
 {
 	struct sit9531x_dev *sitdev = sitdpll->dev;
 
-	if (dir != DPLL_PIN_DIRECTION_INPUT)
+	if (dir == DPLL_PIN_DIRECTION_INPUT) {
+		if (index == SIT9531X_MAX_INPUTS)
+			return sitdev->ocxo_feed[sitdpll->id] !=
+			       SIT9531X_OCXO_NONE;
+		if (index == SIT9531X_INTSYNC_PIN_ID)
+			return false;
+
+		return sit9531x_input_pin_is_registrable(sitdev, index);
+	}
+
+	if (index == SIT9531X_INTSYNC_OUT_PIN_ID)
 		return false;
 
-	if (index == SIT9531X_MAX_INPUTS)
-		return sitdev->ocxo_feed[sitdpll->id] != SIT9531X_OCXO_NONE;
+	if (index >= sitdev->info->num_outputs)
+		return false;
 
-	return sit9531x_input_pin_is_registrable(sitdev, index);
+	return sitdev->out[index].pll_idx == sitdpll->id &&
+	       sitdev->out[index].routed;
 }
 
 static int sit9531x_dpll_pins_register(struct sit9531x_dpll *sitdpll)
@@ -4109,6 +4309,8 @@ static int sit9531x_resume(struct device *dev)
 	sit9531x_ref_pll_mask_rebuild(sitdev);
 	for (i = 0; i < sitdev->info->num_outputs; i++) {
 		struct sit9531x_out *out = &sitdev->out[i];
+		u8 hiz_mask = out->hiz_mask, hiz_state = out->hiz_state;
+		bool enabled = out->enabled, part = out->part_muted;
 		bool routed = out->routed;
 		u8 pll_idx = out->pll_idx;
 
@@ -4119,13 +4321,27 @@ static int sit9531x_resume(struct device *dev)
 		 */
 		out->freq_stale = true;
 		rc = sit9531x_out_state_fetch(sitdev, i);
-		if (rc)
+		/*
+		 * Muted and part-muted outputs keep the record taken before.
+		 * A mute a power loss undid is not written again: the outputs
+		 * run as the loaded configuration sets them.
+		 */
+		if (rc || part ||
+		    (routed && !enabled && out->routed && !out->enabled)) {
+			out->hiz_mask = hiz_mask;
+			out->hiz_state = hiz_state;
+			/* Read the mute again against the restored record */
+			out->state_stale = true;
+		}
+		if (rc) {
 			dev_warn(sitdev->dev,
 				 "out%u: state not read on resume: %d\n",
 				 i, rc);
+			out->state_stale = true;
+		}
 		if (out->routed != routed || out->pll_idx != pll_idx)
 			dev_warn(sitdev->dev,
-				 "out%u: routing changed over suspend\n",
+				 "out%u: routing changed over suspend; its pin stays on the DPLL it was registered on\n",
 				 i);
 	}
 	mutex_unlock(&sitdev->multiop_lock);
