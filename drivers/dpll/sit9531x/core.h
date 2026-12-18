@@ -33,6 +33,9 @@
  */
 #define SIT9531X_OUT_FREQ_CONT_MAX_HZ	800000000ULL
 #define SIT9531X_OUT_FREQ_STEP_HZ	61440000ULL
+#define SIT9531X_OUT_FREQ_MAX_HZ	(SIT9531X_OUT_FREQ_STEP_HZ * 48)
+/* Datasheet Table 6: a single-ended (LVCMOS) output runs up to 250 MHz */
+#define SIT9531X_OUT_FREQ_CMOS_MAX_HZ	250000000ULL
 /*
  * INTSYNC, the inter-PLL sync line, is two pins: an input pin on the PLL that
  * locks to it, numbered after the inputs and the xtal, and an output pin on the
@@ -122,7 +125,14 @@ struct sit9531x_ref {
 
 /*
  * struct sit9531x_out - output state
- * @freq: output frequency in Hz
+ * @freq: output frequency in Hz as last read or set; 0 when the divider chain
+ *   does not resolve
+ * @freq_stale: @freq must be read from the dividers before it is reported;
+ *   set on resume and by a failed read
+ * @divo_torn: DIVO holds a divider the output does not run: a failed write and
+ *   rollback left it part old and part new, or the bank update after a whole
+ *   write failed; @divo_old is written back before the next bank update
+ * @divo_old: the divider before the write that left it torn
  * @enabled: output is driving, not forced into Hi-Z
  * @cmos: CMOS pad enables of ODRn_MISC0 (SIT9531X_OUT_CMOS_ENP/ENN); non-zero
  *   means single-ended: the CMOS pad Hi-Z pairs apply, not the differential
@@ -135,6 +145,9 @@ struct sit9531x_ref {
  */
 struct sit9531x_out {
 	u64		freq;
+	bool		freq_stale;
+	bool		divo_torn;
+	u64		divo_old;
 	bool		enabled;
 	u8		cmos;
 	bool		part_muted;
@@ -265,6 +278,10 @@ struct sit9531x_chan {
  * @irq_ack_fails: consecutive failed INTRB acknowledgements
  * @irq_off: the IRQ thread disabled @irq after failed acknowledgements; the
  *   poll enables it again once the latches clear
+ * @fvco_band_warned: bit per PLL warned for Fref * DIVN outside its VCO
+ *   band; written under @multiop_lock
+ * @loops_open: output loops not yet re-locked
+ * @bank_pending: output divider bank update still to be issued
  */
 struct sit9531x_dev {
 	struct device			*dev;
@@ -279,6 +296,7 @@ struct sit9531x_dev {
 
 	u8			irq_ack_fails;
 	bool			irq_off;
+	u8			fvco_band_warned;
 	struct sit9531x_ref	ref[SIT9531X_MAX_INPUTS + 1]; /* +1 for xtal */
 	struct sit9531x_out	out[SIT9531X_MAX_OUTPUTS];
 	struct sit9531x_chan	chan[SIT9531X_NUM_PLLS];
@@ -296,6 +314,9 @@ struct sit9531x_dev {
 
 	struct gpio_desc	*reset_gpio;
 	int			irq;
+
+	bool			loops_open;
+	bool			bank_pending;
 };
 
 int sit9531x_read_u8(struct sit9531x_dev *sitdev, unsigned int reg,
@@ -322,6 +343,11 @@ int sit9531x_input_prio_remove(struct sit9531x_dev *sitdev, u8 pll_idx,
 			       u8 input_idx);
 int sit9531x_input_prio_add(struct sit9531x_dev *sitdev, u8 pll_idx,
 			    u8 input_idx);
+
+int sit9531x_output_freq_set(struct sit9531x_dev *sitdev, u8 out_idx,
+			     u8 pll_idx, u64 frequency);
+int sit9531x_output_freq_get(struct sit9531x_dev *sitdev, u8 out_idx,
+			     u64 *frequency);
 
 static inline u8 sit9531x_pll_page(u8 pll_idx)
 {
