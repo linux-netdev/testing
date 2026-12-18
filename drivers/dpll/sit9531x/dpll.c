@@ -201,9 +201,10 @@ const struct dpll_device_ops sit9531x_dpll_device_ops = {
  * selection naming the lost one. On manual input select, the selected input is
  * CONNECTED: the one the PLL tracks or last tracked, set to the one the select
  * register names at probe and resume; on the select pins or the indirect
- * choice, none until the PLL first tracks one. A state request is refused. The
- * XO pin reads the PLL's OCXO source as an input pin does, with its priority
- * read-only on a PLL on automatic input select at probe.
+ * choice, none until the PLL first tracks one. A state request is refused. An
+ * output is CONNECTED while driven and DISCONNECTED while muted; SELECTABLE is
+ * refused. The XO pin reads the PLL's OCXO source as an input pin does, with
+ * its priority read-only on a PLL on automatic input select at probe.
  */
 
 /* Caller must hold sitdev->multiop_lock. */
@@ -707,6 +708,9 @@ sit9531x_dpll_output_pin_frequency_get(const struct dpll_pin *pin,
 		sit9531x_output_freq_get(sitdev, dpin->id, frequency);
 	*frequency = sitdev->out[dpin->id].freq_stale ? 0 :
 		     sitdev->out[dpin->id].freq;
+	/* The poll notifies the rate once it reads */
+	if (sitdev->out[dpin->id].freq_stale)
+		sitdev->out[dpin->id].ntf_pending = true;
 	mutex_unlock(&sitdev->multiop_lock);
 
 	return 0;
@@ -725,7 +729,7 @@ sit9531x_dpll_output_pin_frequency_set(const struct dpll_pin *pin,
 	bool moved = false;
 	u8 actual_pll;
 	u64 was, hz;
-	int rc;
+	int rc, get_rc;
 
 	mutex_lock(&sitdev->multiop_lock);
 	actual_pll = sitdev->out[dpin->id].pll_idx;
@@ -744,7 +748,13 @@ sit9531x_dpll_output_pin_frequency_set(const struct dpll_pin *pin,
 	rc = sit9531x_output_freq_set(sitdev, dpin->id, actual_pll,
 				      frequency);
 	if (rc) {
-		if (!sit9531x_output_freq_get(sitdev, dpin->id, &hz))
+		get_rc = sit9531x_output_freq_get(sitdev, dpin->id, &hz);
+		/* No rate: the pin now reports 0 Hz, as frequency_get does */
+		if (get_rc == -ENODATA)
+			hz = 0;
+		if (get_rc && get_rc != -ENODATA)
+			moved = true;
+		else
 			moved |= hz != was;
 	}
 	mutex_unlock(&sitdev->multiop_lock);
@@ -760,8 +770,121 @@ sit9531x_dpll_output_pin_frequency_set(const struct dpll_pin *pin,
 			NL_SET_ERR_MSG(extack, "Output frequency set failed");
 		/* The core notifies only a request that succeeded */
 		dpll_pin = READ_ONCE(dpin->dpll_pin);
-		if (moved && dpll_pin)
-			__dpll_pin_change_ntf(dpll_pin);
+		if (moved && dpll_pin && __dpll_pin_change_ntf(dpll_pin)) {
+			mutex_lock(&sitdev->multiop_lock);
+			sitdev->out[dpin->id].ntf_pending = true;
+			mutex_unlock(&sitdev->multiop_lock);
+		}
+	}
+
+	return rc;
+}
+
+/*
+ * DISCONNECTED while the output is forced to Hi-Z, by a mute request or by the
+ * loaded profile, or routed to no PLL.
+ */
+static int
+sit9531x_dpll_output_pin_state_on_dpll_get(const struct dpll_pin *pin,
+					   void *pin_priv,
+					   const struct dpll_device *dpll,
+					   void *dpll_priv,
+					   enum dpll_pin_state *state,
+					   struct netlink_ext_ack *extack)
+{
+	struct sit9531x_dpll_pin *dpin = pin_priv;
+	struct sit9531x_dpll *sitdpll = dpll_priv;
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	const struct sit9531x_out *out;
+
+	/*
+	 * An error fails the whole pin dump: a failed read reports the cached
+	 * state, and the next get reads again.
+	 */
+	mutex_lock(&sitdev->multiop_lock);
+	out = sit9531x_out_state_get(sitdev, dpin->id);
+	if (out->state_stale)
+		sit9531x_output_state_refresh(sitdev, dpin->id);
+	*state = out->enabled ? DPLL_PIN_STATE_CONNECTED
+			      : DPLL_PIN_STATE_DISCONNECTED;
+	/* The poll notifies the state once it reads */
+	if (out->state_stale)
+		sitdev->out[dpin->id].ntf_pending = true;
+	mutex_unlock(&sitdev->multiop_lock);
+
+	return 0;
+}
+
+/*
+ * Force Hi-Z through the slot's Hi-Z force/state register pairs: differential,
+ * CMOS OutP and CMOS OutN.
+ */
+static int
+sit9531x_dpll_output_pin_state_on_dpll_set(const struct dpll_pin *pin,
+					   void *pin_priv,
+					   const struct dpll_device *dpll,
+					   void *dpll_priv,
+					   enum dpll_pin_state state,
+					   struct netlink_ext_ack *extack)
+{
+	bool enable = state == DPLL_PIN_STATE_CONNECTED;
+	struct sit9531x_dpll_pin *dpin = pin_priv;
+	struct sit9531x_dpll *sitdpll = dpll_priv;
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	bool was_enabled, changed;
+	int rc;
+
+	/* An output is routed explicitly, not a selection candidate */
+	if (!enable && state != DPLL_PIN_STATE_DISCONNECTED) {
+		NL_SET_ERR_MSG(extack,
+			       "An output is driven or not; use connected or disconnected");
+		return -EINVAL;
+	}
+
+	mutex_lock(&sitdev->multiop_lock);
+
+	/* Routing that changed over suspend can leave the output unrouted */
+	if (enable && !sitdev->out[dpin->id].routed) {
+		mutex_unlock(&sitdev->multiop_lock);
+		NL_SET_ERR_MSG(extack, "Output not routed to any PLL");
+		return -ENODEV;
+	}
+
+	/*
+	 * Skip a request for the current state. One CMOS pad forced and the
+	 * other not is neither state, unless the configuration forces that pad.
+	 */
+	if (!sit9531x_output_state_refresh(sitdev, dpin->id) &&
+	    sitdev->out[dpin->id].enabled == enable &&
+	    !sitdev->out[dpin->id].part_muted) {
+		mutex_unlock(&sitdev->multiop_lock);
+		return 0;
+	}
+
+	was_enabled = sitdev->out[dpin->id].enabled;
+
+	rc = sit9531x_output_mute_set(sitdev, dpin->id, !enable);
+
+	changed = sitdev->out[dpin->id].enabled != was_enabled ||
+		  sitdev->out[dpin->id].state_stale;
+
+	mutex_unlock(&sitdev->multiop_lock);
+
+	if (rc) {
+		struct dpll_pin *dpll_pin;
+
+		NL_SET_ERR_MSG(extack, "Failed to set output pin state");
+		/*
+		 * The core notifies only a request that succeeded. Teardown
+		 * clears dpll_pin without the core's lock, which is held here;
+		 * read it once, as a set handle stays valid until this returns.
+		 */
+		dpll_pin = READ_ONCE(dpin->dpll_pin);
+		if (changed && dpll_pin && __dpll_pin_change_ntf(dpll_pin)) {
+			mutex_lock(&sitdev->multiop_lock);
+			sitdev->out[dpin->id].ntf_pending = true;
+			mutex_unlock(&sitdev->multiop_lock);
+		}
 	}
 
 	return rc;
@@ -771,6 +894,8 @@ static const struct dpll_pin_ops sit9531x_dpll_output_pin_ops = {
 	.direction_get		= sit9531x_dpll_output_pin_direction_get,
 	.frequency_get		= sit9531x_dpll_output_pin_frequency_get,
 	.frequency_set		= sit9531x_dpll_output_pin_frequency_set,
+	.state_on_dpll_get	= sit9531x_dpll_output_pin_state_on_dpll_get,
+	.state_on_dpll_set	= sit9531x_dpll_output_pin_state_on_dpll_set,
 };
 
 const struct dpll_pin_ops *
@@ -884,8 +1009,41 @@ void sit9531x_dpll_pin_baseline(struct sit9531x_dpll_pin *pin)
 }
 
 /*
- * Notify a changed lock status, pin state or priority; called from
- * sit9531x_dev_periodic_work().
+ * Re-read an output with a pending change notification; return true once the
+ * read succeeds. Caller must hold sitdev->multiop_lock.
+ */
+static bool
+sit9531x_dpll_output_ntf_pending(struct sit9531x_dev *sitdev,
+				 const struct sit9531x_dpll_pin *pin)
+{
+	struct sit9531x_out *out;
+
+	if (sit9531x_dpll_is_input_pin(pin) ||
+	    pin->id >= sitdev->info->num_outputs)
+		return false;
+
+	out = &sitdev->out[pin->id];
+	if (!out->ntf_pending)
+		return false;
+	if (out->state_stale && sit9531x_output_state_refresh(sitdev, pin->id))
+		return false;
+	/* The notification carries the rate: read it first */
+	if (out->freq_stale) {
+		u64 hz;
+
+		if (sit9531x_output_freq_get(sitdev, pin->id, &hz) &&
+		    out->freq_stale)
+			return false;
+	}
+
+	out->ntf_pending = false;
+
+	return true;
+}
+
+/*
+ * Notify a changed lock status, pin state, operational state or priority and
+ * retry a notification that failed; called from sit9531x_dev_periodic_work().
  */
 void sit9531x_dpll_changes_check(struct sit9531x_dpll *sitdpll)
 {
@@ -942,8 +1100,11 @@ void sit9531x_dpll_changes_check(struct sit9531x_dpll *sitdpll)
 			continue;
 		}
 
-		if (!sit9531x_dpll_is_selection_pin(pin))
+		if (!sit9531x_dpll_is_selection_pin(pin)) {
+			pin->ntf_pending |=
+				sit9531x_dpll_output_ntf_pending(sitdev, pin);
 			continue;
+		}
 
 		sit9531x_dpll_pin_snapshot(sitdpll, pin, &state, &operstate,
 					   &prio);

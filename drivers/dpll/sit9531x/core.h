@@ -137,8 +137,20 @@ struct sit9531x_ref {
  * @cmos: CMOS pad enables of ODRn_MISC0 (SIT9531X_OUT_CMOS_ENP/ENN); non-zero
  *   means single-ended: the CMOS pad Hi-Z pairs apply, not the differential
  *   one, and a pad not enabled is not driven
- * @part_muted: single-ended with one pad forced and the other not; reported
- *   as driven
+ * @state_stale: cached mute state must be read back before it is reported
+ * @ntf_pending: pin change not yet notified; the poll notifies once the state
+ *   is read
+ * @part_muted: CMOS on both pads, one pad forced and the other not, where
+ *   @hiz_mask and @hiz_state do not keep the forced pad forced; reported as
+ *   driven, and a state request on it is never skipped. The driver's mute
+ *   forces both pads.
+ * @hiz_mask: bit per Hi-Z pair, the MASK bit an unmute writes back; read at
+ *   probe and on resume, where sit9531x_resume() keeps the old record of an
+ *   output it could not read, one part-muted before it, and one muted
+ *   before it and not driven after it. On an output muted at that read, the
+ *   pair the mute is read from, or every pair if a mute left all forced, is
+ *   taken as the mute and its bit cleared, so that an unmute drives it
+ * @hiz_state: bit per Hi-Z pair, the STATE bit an unmute writes back
  * @routed: mapped to @pll_idx by the loaded configuration; an output
  *   unrouted at probe has no pin
  * @pll_idx: PLL driving this output (0-3)
@@ -150,7 +162,11 @@ struct sit9531x_out {
 	u64		divo_old;
 	bool		enabled;
 	u8		cmos;
+	bool		state_stale;
+	bool		ntf_pending;
 	bool		part_muted;
+	u8		hiz_mask;
+	u8		hiz_state;
 	bool		routed;
 	u8		pll_idx;
 };
@@ -282,6 +298,7 @@ struct sit9531x_chan {
  *   band; written under @multiop_lock
  * @loops_open: output loops not yet re-locked
  * @bank_pending: output divider bank update still to be issued
+ * @outsys_key_pending: output-system debug key not closed
  */
 struct sit9531x_dev {
 	struct device			*dev;
@@ -317,6 +334,7 @@ struct sit9531x_dev {
 
 	bool			loops_open;
 	bool			bank_pending;
+	bool			outsys_key_pending;
 };
 
 int sit9531x_read_u8(struct sit9531x_dev *sitdev, unsigned int reg,
@@ -343,6 +361,10 @@ int sit9531x_input_prio_remove(struct sit9531x_dev *sitdev, u8 pll_idx,
 			       u8 input_idx);
 int sit9531x_input_prio_add(struct sit9531x_dev *sitdev, u8 pll_idx,
 			    u8 input_idx);
+
+int sit9531x_output_mute_set(struct sit9531x_dev *sitdev, u8 index, bool mute);
+int sit9531x_output_state_refresh(struct sit9531x_dev *sitdev,
+				  u8 out_idx);
 
 int sit9531x_output_freq_set(struct sit9531x_dev *sitdev, u8 out_idx,
 			     u8 pll_idx, u64 frequency);
