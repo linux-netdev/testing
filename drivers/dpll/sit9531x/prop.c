@@ -257,14 +257,6 @@ sit9531x_pin_props_get(struct sit9531x_dev *sitdev,
 		goto err_alloc_ranges;
 	}
 
-	/* The binding gives an input one rate; it seeds the input's rate */
-	if (num_freqs > 0 && dir == DPLL_PIN_DIRECTION_INPUT && !xo)
-		curr_freq = freqs[0];
-
-skip_fwnode_props:
-	if (sync_in || sync_out)
-		return props;
-
 	/* A rate written as a 64-bit cell reads as 0, then the rate */
 	for (i = 0; i < num_freqs; i++) {
 		if (!freqs[i]) {
@@ -274,6 +266,33 @@ skip_fwnode_props:
 				props->package_label);
 			goto err_alloc_ranges;
 		}
+	}
+
+	/*
+	 * The driver does not read an input's rate. The binding gives an input
+	 * one rate, the one wired to it; the first listed rate seeds it.
+	 */
+	if (num_freqs > 0 && dir == DPLL_PIN_DIRECTION_INPUT && !xo)
+		curr_freq = freqs[0];
+
+skip_fwnode_props:
+	if (sync_in || sync_out)
+		return props;
+
+	/*
+	 * Read the divider once so a bus fault fails the probe and the cached
+	 * rate starts at the running one; -ENODATA is an unprogrammed divider
+	 * or unknown VCO rate.
+	 */
+	if (dir == DPLL_PIN_DIRECTION_OUTPUT &&
+	    index < sitdev->info->num_outputs) {
+		u64 hw_freq;
+
+		mutex_lock(&sitdev->multiop_lock);
+		rc = sit9531x_output_freq_get(sitdev, index, &hw_freq);
+		mutex_unlock(&sitdev->multiop_lock);
+		if (rc && rc != -ENODATA)
+			goto err_alloc_ranges;
 	}
 
 	/*
@@ -287,8 +306,12 @@ skip_fwnode_props:
 		goto err_alloc_ranges;
 	}
 
-	/* Set after the last allocation that can fail */
-	if (curr_freq && dir == DPLL_PIN_DIRECTION_INPUT)
+	/*
+	 * Set after the last allocation that can fail, and only once, as pins
+	 * of other DPLLs on this input may already be published.
+	 */
+	if (curr_freq && dir == DPLL_PIN_DIRECTION_INPUT &&
+	    !sitdev->ref[index].freq)
 		sitdev->ref[index].freq = curr_freq;
 
 	j = 0;
@@ -296,15 +319,30 @@ skip_fwnode_props:
 	for (i = 0; i < num_freqs; i++) {
 		struct dpll_pin_frequency freq = DPLL_PIN_FREQUENCY(freqs[i]);
 
+		if (dir == DPLL_PIN_DIRECTION_OUTPUT &&
+		    index < sitdev->info->num_outputs &&
+		    sitdev->out[index].cmos &&
+		    freqs[i] > SIT9531X_OUT_FREQ_CMOS_MAX_HZ) {
+			dev_warn(sitdev->dev,
+				 "%s: %u Hz is above the LVCMOS limit, not listed\n",
+				 props->package_label, freqs[i]);
+			continue;
+		}
 		ranges[j++] = freq;
 	}
 
 	if (!num_freqs && dir == DPLL_PIN_DIRECTION_OUTPUT) {
+		/* Read before the pins are registered */
+		bool cmos = sitdev->out[index].cmos;
+
 		/* Datasheet minimum 0.5 Hz; the core counts whole hertz */
 		ranges[j].min = 1;
-		ranges[j].max = SIT9531X_OUT_FREQ_CONT_MAX_HZ;
+		ranges[j].max = cmos ? SIT9531X_OUT_FREQ_CMOS_MAX_HZ :
+				       SIT9531X_OUT_FREQ_CONT_MAX_HZ;
 		j++;
-		for (i = 0; i < ARRAY_SIZE(sit9531x_out_freq_mult); i++) {
+		/* Every multiple is above the LVCMOS limit */
+		for (i = 0; !cmos && i < ARRAY_SIZE(sit9531x_out_freq_mult);
+		     i++) {
 			u64 hz = SIT9531X_OUT_FREQ_STEP_HZ *
 				 sit9531x_out_freq_mult[i];
 			struct dpll_pin_frequency f = DPLL_PIN_FREQUENCY(hz);
