@@ -14,6 +14,7 @@
 #include <linux/dpll.h>
 #include <linux/err.h>
 #include <linux/fwnode.h>
+#include <linux/math64.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -194,6 +195,24 @@ sit9531x_pin_props_get(struct sit9531x_dev *sitdev,
 		props->dpll_props.capabilities =
 			DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
 		curr_freq = 0;
+
+		/*
+		 * A delay fits one output period, which a rate change moves;
+		 * the core keeps pin limits fixed, so a known running rate and
+		 * the listed rates give the range below, the longest period,
+		 * and a request beyond the running period is refused.
+		 */
+		props->dpll_props.phase_range.min =
+			-SIT9531X_OUT_PHASE_ADJ_MAX_PS;
+		props->dpll_props.phase_range.max =
+			SIT9531X_OUT_PHASE_ADJ_MAX_PS;
+		/*
+		 * The grid is whole VCO cycles plus 30 ps steps. A VCO period
+		 * is rarely a whole number of ps, so no phase_gran fits; a
+		 * request within the output period goes to the nearest grid
+		 * point, and the getter reports what was programmed.
+		 */
+		props->dpll_props.phase_gran = 1;
 	}
 
 	sit9531x_prop_pin_package_label_set(sitdev, props, dir, index);
@@ -353,6 +372,21 @@ skip_fwnode_props:
 		struct dpll_pin_frequency f = DPLL_PIN_FREQUENCY(curr_freq);
 
 		ranges[j++] = f;
+	}
+
+	/* An unknown running rate leaves a delay read unfolded: no bound */
+	if (j > 0 && dir == DPLL_PIN_DIRECTION_OUTPUT && !xo &&
+	    index < sitdev->info->num_outputs && sitdev->out[index].freq) {
+		u64 lo = sitdev->out[index].freq, max_ps;
+
+		for (i = 0; i < j; i++)
+			lo = min(lo, ranges[i].min);
+		/* A delay read at any of these rates is within its period */
+		max_ps = div64_u64(1000000000000ULL, lo) - 1;
+		if (max_ps < SIT9531X_OUT_PHASE_ADJ_MAX_PS) {
+			props->dpll_props.phase_range.min = -(s32)max_ps;
+			props->dpll_props.phase_range.max = max_ps;
+		}
 	}
 
 	if (j > 0) {
