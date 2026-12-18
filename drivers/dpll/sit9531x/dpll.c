@@ -35,6 +35,17 @@ sit9531x_dpll_is_xo_pin(const struct sit9531x_dpll_pin *pin)
 }
 
 /*
+ * Check if the pin is a reference the snapshot tracks; the XO, whose state
+ * also changes without a request, is tracked apart.
+ */
+static bool
+sit9531x_dpll_is_selection_pin(const struct sit9531x_dpll_pin *pin)
+{
+	return sit9531x_dpll_is_input_pin(pin) &&
+	       !sit9531x_dpll_is_xo_pin(pin);
+}
+
+/*
  * A frozen PLL that selects by priority with an empty table is in forced
  * holdover; report holdover only while its holdover memory is valid.
  */
@@ -191,7 +202,8 @@ const struct dpll_device_ops sit9531x_dpll_device_ops = {
  * CONNECTED: the one the PLL tracks or last tracked, set to the one the select
  * register names at probe and resume; on the select pins or the indirect
  * choice, none until the PLL first tracks one. A state request is refused. The
- * XO pin reads the PLL's OCXO source as an input pin does and takes no request.
+ * XO pin reads the PLL's OCXO source as an input pin does, with its priority
+ * read-only on a PLL on automatic input select at probe.
  */
 
 /* Caller must hold sitdev->multiop_lock. */
@@ -426,6 +438,10 @@ sit9531x_dpll_input_pin_state_on_dpll_set(const struct dpll_pin *pin,
 		break;
 	}
 
+	/* The core notifies this request; the poll compares to this record */
+	if (!rc)
+		sit9531x_dpll_pin_baseline(dpin);
+
 	mutex_unlock(&sitdev->multiop_lock);
 
 	if (rc == -ENOSPC)
@@ -437,16 +453,103 @@ sit9531x_dpll_input_pin_state_on_dpll_set(const struct dpll_pin *pin,
 	return rc;
 }
 
+/* Report the configured priority of the source on this PLL, listed or not */
+static int
+sit9531x_dpll_input_pin_prio_get(const struct dpll_pin *pin, void *pin_priv,
+				 const struct dpll_device *dpll,
+				 void *dpll_priv, u32 *prio,
+				 struct netlink_ext_ack *extack)
+{
+	struct sit9531x_dpll_pin *dpin = pin_priv;
+	struct sit9531x_dpll *sitdpll = dpll_priv;
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	u8 slot;
+	int rc;
+
+	mutex_lock(&sitdev->multiop_lock);
+	/* As the poll records it: a PLL on manual input select uses no table */
+	if (sit9531x_chan_state_get(sitdev, sitdpll->id)->manual_input) {
+		slot = dpin->prio;
+		rc = 0;
+	} else {
+		rc = sit9531x_input_prio_get(sitdev, sitdpll->id,
+					     sit9531x_input_hw_src(dpin->id),
+					     &slot);
+	}
+	mutex_unlock(&sitdev->multiop_lock);
+	if (rc)
+		return rc;
+
+	*prio = slot;
+	return 0;
+}
+
+/*
+ * Rewrite the Page 1 priority table for a listed pin; an unlisted pin keeps the
+ * priority until it is connected.
+ */
+static int
+sit9531x_dpll_input_pin_prio_set(const struct dpll_pin *pin, void *pin_priv,
+				 const struct dpll_device *dpll,
+				 void *dpll_priv, u32 prio,
+				 struct netlink_ext_ack *extack)
+{
+	struct sit9531x_dpll_pin *dpin = pin_priv;
+	struct sit9531x_dpll *sitdpll = dpll_priv;
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	int rc;
+
+	if (dpin->dir != DPLL_PIN_DIRECTION_INPUT) {
+		NL_SET_ERR_MSG(extack, "Priority applies only to input pins");
+		return -EINVAL;
+	}
+
+	if (prio > U8_MAX) {
+		NL_SET_ERR_MSG(extack, "Priority out of range (0-255)");
+		return -EINVAL;
+	}
+
+	mutex_lock(&sitdev->multiop_lock);
+	if (sit9531x_chan_state_get(sitdev, sitdpll->id)->manual_input) {
+		mutex_unlock(&sitdev->multiop_lock);
+		return sit9531x_dpll_manual_select_refuse(extack);
+	}
+	if (dpin->id < SIT9531X_MAX_INPUTS && sit9531x_input_is_n(dpin->id) &&
+	    sitdev->ref[dpin->id].sig_mode == SIT9531X_MODE_DE) {
+		mutex_unlock(&sitdev->multiop_lock);
+		NL_SET_ERR_MSG(extack,
+			       "Input pair is differential; use its P-lane pin");
+		return -EOPNOTSUPP;
+	}
+	rc = sit9531x_input_prio_set(sitdev, sitdpll->id,
+				     sit9531x_input_hw_src(dpin->id),
+				     (u8)prio);
+	/* The core notifies this request; the poll compares to this record */
+	if (!rc)
+		sit9531x_dpll_pin_baseline(dpin);
+	mutex_unlock(&sitdev->multiop_lock);
+
+	if (rc) {
+		NL_SET_ERR_MSG(extack, "Failed to set input priority");
+		return rc;
+	}
+
+	return 0;
+}
+
 static const struct dpll_pin_ops sit9531x_dpll_input_pin_ops = {
 	.direction_get		= sit9531x_dpll_input_pin_direction_get,
 	.state_on_dpll_get	= sit9531x_dpll_input_pin_state_on_dpll_get,
 	.state_on_dpll_set	= sit9531x_dpll_input_pin_state_on_dpll_set,
 	.operstate_on_dpll_get	= sit9531x_dpll_input_pin_operstate_on_dpll_get,
+	.prio_get		= sit9531x_dpll_input_pin_prio_get,
+	.prio_set		= sit9531x_dpll_input_pin_prio_set,
 };
 
 /*
  * For a PLL on manual input select: the select pins or register choose the
- * reference, so a state request is refused and the pin has no priority.
+ * reference, so a state or priority request is refused and the pin reports
+ * no priority.
  */
 static int
 sit9531x_dpll_manual_pin_state_on_dpll_set(const struct dpll_pin *pin,
@@ -459,14 +562,27 @@ sit9531x_dpll_manual_pin_state_on_dpll_set(const struct dpll_pin *pin,
 	return sit9531x_dpll_manual_select_refuse(extack);
 }
 
+static int
+sit9531x_dpll_manual_pin_prio_set(const struct dpll_pin *pin, void *pin_priv,
+				  const struct dpll_device *dpll,
+				  void *dpll_priv, const u32 prio,
+				  struct netlink_ext_ack *extack)
+{
+	return sit9531x_dpll_manual_select_refuse(extack);
+}
+
 static const struct dpll_pin_ops sit9531x_dpll_input_pin_manual_ops = {
 	.direction_get		= sit9531x_dpll_input_pin_direction_get,
 	.state_on_dpll_get	= sit9531x_dpll_input_pin_state_on_dpll_get,
 	.state_on_dpll_set	= sit9531x_dpll_manual_pin_state_on_dpll_set,
+	.prio_set		= sit9531x_dpll_manual_pin_prio_set,
 	.operstate_on_dpll_get	= sit9531x_dpll_input_pin_operstate_on_dpll_get,
 };
 
-/* The XO is the OCXO source of the PLL's table, reported as any input */
+/*
+ * The XO is the OCXO source of the PLL's table and reads as any input does;
+ * its priority is the one the table sorts that source by. It has no setter.
+ */
 
 static int
 sit9531x_dpll_xo_pin_state_on_dpll_get(const struct dpll_pin *pin,
@@ -488,6 +604,14 @@ sit9531x_dpll_xo_pin_state_on_dpll_get(const struct dpll_pin *pin,
 }
 
 static const struct dpll_pin_ops sit9531x_dpll_xo_pin_ops = {
+	.direction_get		= sit9531x_dpll_input_pin_direction_get,
+	.state_on_dpll_get	= sit9531x_dpll_xo_pin_state_on_dpll_get,
+	.operstate_on_dpll_get	= sit9531x_dpll_input_pin_operstate_on_dpll_get,
+	.prio_get		= sit9531x_dpll_input_pin_prio_get,
+};
+
+/* For a PLL on manual input select, which uses no priority table */
+static const struct dpll_pin_ops sit9531x_dpll_xo_pin_manual_ops = {
 	.direction_get		= sit9531x_dpll_input_pin_direction_get,
 	.state_on_dpll_get	= sit9531x_dpll_xo_pin_state_on_dpll_get,
 	.operstate_on_dpll_get	= sit9531x_dpll_input_pin_operstate_on_dpll_get,
@@ -513,19 +637,103 @@ const struct dpll_pin_ops *
 sit9531x_dpll_pin_ops_get(const struct sit9531x_dpll_pin *pin)
 {
 	const struct sit9531x_dev *sitdev = pin->dpll->dev;
+	bool manual;
 
 	if (!sit9531x_dpll_is_input_pin(pin))
 		return &sit9531x_dpll_output_pin_ops;
-	if (sit9531x_dpll_is_xo_pin(pin))
-		return &sit9531x_dpll_xo_pin_ops;
 	/* As read at probe, before any pin is registered */
-	if (sit9531x_chan_state_get(sitdev, pin->dpll->id)->manual_input)
-		return &sit9531x_dpll_input_pin_manual_ops;
-	return &sit9531x_dpll_input_pin_ops;
+	manual = sit9531x_chan_state_get(sitdev, pin->dpll->id)->manual_input;
+	if (sit9531x_dpll_is_xo_pin(pin))
+		return manual ? &sit9531x_dpll_xo_pin_manual_ops :
+				&sit9531x_dpll_xo_pin_ops;
+	return manual ? &sit9531x_dpll_input_pin_manual_ops :
+			&sit9531x_dpll_input_pin_ops;
 }
 
 /*
- * Send notifications for changed lock status and pin state; called from
+ * Check if the pin reports a priority: by the ops it was registered with, or
+ * before registration by the ops it gets.
+ */
+static bool sit9531x_dpll_pin_reports_prio(const struct sit9531x_dpll_pin *pin)
+{
+	const struct dpll_pin_ops *ops = pin->ops;
+
+	if (!ops)
+		ops = sit9531x_dpll_pin_ops_get(pin);
+
+	return ops->prio_get;
+}
+
+/* Caller must hold sitdev->multiop_lock. */
+static void sit9531x_dpll_pin_snapshot(struct sit9531x_dpll *sitdpll,
+				       const struct sit9531x_dpll_pin *pin,
+				       enum dpll_pin_state *state,
+				       enum dpll_pin_operstate *operstate,
+				       u8 *prio)
+{
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	u8 id = pin->id;
+
+	sit9531x_dpll_selection_state_get(sitdev, sitdpll, id, state);
+	sit9531x_dpll_selection_operstate_get(sitdev, sitdpll, id, operstate);
+	/* Keep the record on a manual PLL and for a pin without prio_get */
+	if (sit9531x_chan_state_get(sitdev, sitdpll->id)->manual_input ||
+	    !sit9531x_dpll_pin_reports_prio(pin) ||
+	    sit9531x_input_prio_get(sitdev, sitdpll->id,
+				    sit9531x_input_hw_src(id), prio))
+		*prio = pin->prio;
+}
+
+/*
+ * Record the priority the XO pin reports; return true if it changed. Caller
+ * must hold sitdev->multiop_lock.
+ */
+static bool sit9531x_dpll_xo_prio_update(struct sit9531x_dpll *sitdpll,
+					 struct sit9531x_dpll_pin *pin)
+{
+	struct sit9531x_dev *sitdev = sitdpll->dev;
+	u8 prio;
+
+	if (sit9531x_chan_state_get(sitdev, sitdpll->id)->manual_input ||
+	    !sit9531x_dpll_pin_reports_prio(pin) ||
+	    sit9531x_input_prio_get(sitdev, sitdpll->id,
+				    sit9531x_input_hw_src(pin->id), &prio) ||
+	    prio == pin->prio)
+		return false;
+
+	pin->prio = prio;
+
+	return true;
+}
+
+/*
+ * Record what the pin reports, for the poll to compare: before the pin is
+ * registered, so the first poll notifies a change a request made, and after a
+ * state or priority request that succeeded, which the core notifies. Caller
+ * must hold sitdev->multiop_lock.
+ */
+void sit9531x_dpll_pin_baseline(struct sit9531x_dpll_pin *pin)
+{
+	struct sit9531x_dpll *sitdpll = pin->dpll;
+
+	lockdep_assert_held(&sitdpll->dev->multiop_lock);
+
+	if (sit9531x_dpll_is_xo_pin(pin)) {
+		sit9531x_dpll_selection_state_get(sitdpll->dev, sitdpll,
+						  pin->id, &pin->pin_state);
+		sit9531x_dpll_selection_operstate_get(sitdpll->dev, sitdpll,
+						      pin->id, &pin->operstate);
+		sit9531x_dpll_xo_prio_update(sitdpll, pin);
+	}
+	if (!sit9531x_dpll_is_selection_pin(pin))
+		return;
+
+	sit9531x_dpll_pin_snapshot(sitdpll, pin, &pin->pin_state,
+				   &pin->operstate, &pin->prio);
+}
+
+/*
+ * Notify a changed lock status, pin state or priority; called from
  * sit9531x_dev_periodic_work().
  */
 void sit9531x_dpll_changes_check(struct sit9531x_dpll *sitdpll)
@@ -558,40 +766,63 @@ void sit9531x_dpll_changes_check(struct sit9531x_dpll *sitdpll)
 	if (sitdpll->ntf_pending && !dpll_device_change_ntf(sitdpll->dpll_dev))
 		sitdpll->ntf_pending = false;
 
+	mutex_lock(&sitdev->multiop_lock);
 	list_for_each_entry(pin, &sitdpll->pins, list) {
 		enum dpll_pin_operstate operstate;
-		const struct dpll_pin_ops *ops;
 		enum dpll_pin_state state;
 		bool changed;
+		u8 prio;
 
-		/*
-		 * Only references, the XO among them, change state or
-		 * operational state without a request.
-		 */
-		if (!sit9531x_dpll_is_input_pin(pin))
+		/* A table written outside the driver moves the XO too */
+		if (sit9531x_dpll_is_xo_pin(pin)) {
+			sit9531x_dpll_selection_state_get(sitdev, sitdpll,
+							  pin->id, &state);
+			sit9531x_dpll_selection_operstate_get(sitdev, sitdpll,
+							      pin->id,
+							      &operstate);
+			if (state != pin->pin_state ||
+			    operstate != pin->operstate) {
+				pin->pin_state = state;
+				pin->operstate = operstate;
+				pin->ntf_pending = true;
+			}
+			pin->ntf_pending |=
+				sit9531x_dpll_xo_prio_update(sitdpll, pin);
+			continue;
+		}
+
+		if (!sit9531x_dpll_is_selection_pin(pin))
 			continue;
 
-		/* The callbacks the pin was registered with */
-		ops = pin->ops;
-		rc = ops->state_on_dpll_get(pin->dpll_pin, pin,
-					    sitdpll->dpll_dev, sitdpll,
-					    &state, NULL);
-		if (rc)
-			continue;
-		rc = ops->operstate_on_dpll_get(pin->dpll_pin, pin,
-						sitdpll->dpll_dev, sitdpll,
-						&operstate, NULL);
-		if (rc)
-			continue;
+		sit9531x_dpll_pin_snapshot(sitdpll, pin, &state, &operstate,
+					   &prio);
 
-		changed = pin->seen && (state != pin->pin_state ||
-				       operstate != pin->operstate);
+		changed = state != pin->pin_state ||
+			  operstate != pin->operstate || prio != pin->prio;
+		if (changed)
+			dev_dbg(sitdev->dev,
+				"%s: state %u->%u operstate %u->%u prio %u->%u\n",
+				pin->label, pin->pin_state, state,
+				pin->operstate, operstate, pin->prio, prio);
+
 		pin->pin_state = state;
 		pin->operstate = operstate;
-		pin->seen = true;
-		if (changed) {
-			dev_dbg(sitdev->dev, "%s state changed\n", pin->label);
-			dpll_pin_change_ntf(pin->dpll_pin);
-		}
+		pin->prio = prio;
+
+		/*
+		 * The notification takes DPLL-subsystem locks the callbacks run
+		 * under; send it after dropping multiop_lock.
+		 */
+		if (changed)
+			pin->ntf_pending = true;
+	}
+	mutex_unlock(&sitdev->multiop_lock);
+
+	list_for_each_entry(pin, &sitdpll->pins, list) {
+		if (!pin->ntf_pending)
+			continue;
+		if (dpll_pin_change_ntf(pin->dpll_pin))
+			continue;
+		pin->ntf_pending = false;
 	}
 }
