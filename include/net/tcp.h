@@ -2901,6 +2901,7 @@ struct tcp_ulp_ops {
 	/* clone ulp */
 	void (*clone)(const struct request_sock *req, struct sock *newsk,
 		      const gfp_t priority);
+	void (*recv_window_closed)(struct sock *sk);
 
 	char		name[TCP_ULP_NAME_MAX];
 	struct module	*owner;
