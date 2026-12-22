@@ -1963,6 +1963,8 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 	struct usbnet		*dev = usb_get_intfdata(intf);
 
 	if (!dev->suspend_count++) {
+		bool open;
+
 		spin_lock_irq(&dev->txq.lock);
 		/* don't autosuspend while transmitting */
 		if (dev->txq.qlen && PMSG_IS_AUTO(message)) {
@@ -1973,11 +1975,21 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 			set_bit(EVENT_DEV_ASLEEP, &dev->flags);
 			spin_unlock_irq(&dev->txq.lock);
 		}
+
+		/*
+		 * Only detach/reattach an interface that usbnet_open() has
+		 * fully opened: netif_device_attach() arms the TX watchdog
+		 * whenever netif_running() is true, which is already the case
+		 * while __dev_open() is still calling usbnet_open().
+		 */
+		open = test_bit(EVENT_DEV_OPEN, &dev->flags);
+
 		/*
 		 * accelerate emptying of the rx and queues, to avoid
 		 * having everything error out.
 		 */
-		netif_device_detach(dev->net);
+		if (open)
+			netif_device_detach(dev->net);
 		usbnet_terminate_urbs(dev);
 		__usbnet_status_stop_force(dev);
 
@@ -1985,7 +1997,8 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 		 * reattach so runtime management can use and
 		 * wake the device
 		 */
-		netif_device_attach(dev->net);
+		if (open)
+			netif_device_attach(dev->net);
 	}
 	return 0;
 }
