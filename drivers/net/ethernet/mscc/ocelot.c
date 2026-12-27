@@ -2183,6 +2183,7 @@ int ocelot_port_mdb_add(struct ocelot *ocelot, int port,
 		dev_err(ocelot->dev,
 			"Cannot allocate PGID for mdb %pM vid %d\n",
 			mc->addr, mc->vid);
+		list_del(&mc->list);
 		devm_kfree(ocelot->dev, mc);
 		return PTR_ERR(pgid);
 	}
@@ -2435,6 +2436,7 @@ static int ocelot_migrate_mc(struct ocelot *ocelot, struct ocelot_multicast *mc,
 		dev_err(ocelot->dev,
 			"Cannot allocate PGID for mdb %pM vid %d\n",
 			mc->addr, mc->vid);
+		list_del(&mc->list);
 		devm_kfree(ocelot->dev, mc);
 		return PTR_ERR(pgid);
 	}
