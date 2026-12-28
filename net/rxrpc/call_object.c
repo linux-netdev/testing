@@ -450,7 +450,7 @@ void rxrpc_incoming_call(struct rxrpc_sock *rx,
 
 	rcu_assign_pointer(call->socket, rx);
 	call->call_id		= sp->hdr.callNumber;
-	call->dest_srx.srx_service = sp->hdr.serviceId;
+	call->dest_srx.srx_service = conn->service_id;
 	call->cid		= sp->hdr.cid;
 	call->cong_tstamp	= skb->tstamp;
 
